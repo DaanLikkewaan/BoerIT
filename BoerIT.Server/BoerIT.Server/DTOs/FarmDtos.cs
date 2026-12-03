@@ -4,13 +4,15 @@ public record CreateFarmRequest(
     string Name,
     string? Description,
     string? Location,
-    decimal LandHectares);
+    decimal LandHectares,
+    string? Currency);
 
 public record UpdateFarmRequest(
     string Name,
     string? Description,
     string? Location,
-    decimal LandHectares);
+    decimal LandHectares,
+    string? Currency);
 
 public record FarmResponse(
     Guid Id,
@@ -19,5 +21,6 @@ public record FarmResponse(
     string? Description,
     string? Location,
     decimal LandHectares,
+    string Currency,
     DateTime CreatedAt,
     DateTime? UpdatedAt);

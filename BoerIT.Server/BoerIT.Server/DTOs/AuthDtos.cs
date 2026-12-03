@@ -6,6 +6,10 @@ public record RegisterRequest(
     string FirstName,
     string LastName);
 
+public record ForgotPasswordRequest(string Email, string? Language);
+
+public record ResetPasswordRequest(string Token, string NewPassword);
+
 public record LoginRequest(
     string Email,
     string Password);

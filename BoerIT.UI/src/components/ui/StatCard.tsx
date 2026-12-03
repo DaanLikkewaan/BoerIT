@@ -17,7 +17,7 @@ export function StatCard({ label, value, icon: Icon, trend, className }: StatCar
     )}>
       <div className="flex items-start justify-between">
         <div className="flex-1">
-          <p className="text-stone-400 text-xs font-medium uppercase tracking-wider">{label}</p>
+          <p className="text-stone-300 text-sm font-medium">{label}</p>
           <p className="text-white text-2xl font-semibold mt-1.5">{value}</p>
           {trend && (
             <p className={cn(

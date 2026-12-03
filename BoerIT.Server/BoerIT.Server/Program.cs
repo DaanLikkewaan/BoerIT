@@ -4,6 +4,7 @@ using BoerIT.Server.Middleware;
 using BoerIT.Server.Startup;
 using BoerIT.DbUp;
 using BoerIT.Service;
+using BoerIT.Service.Email;
 using BoerIT.Service.Interfaces;
 using BoerIT.Service.Services;
 using Dapper;
@@ -36,6 +37,13 @@ builder.Services.AddSingleton<IUserRepository>(_ => new UserRepository(connectio
 builder.Services.AddSingleton<IFarmRepository>(_ => new FarmRepository(connectionString));
 builder.Services.AddSingleton<IParameterRepository>(_ => new ParameterRepository(connectionString));
 builder.Services.AddSingleton<IForecastRepository>(_ => new ForecastRepository(connectionString));
+
+// Email: real SMTP when an Smtp:Host is configured, otherwise emails are written
+// to the log (local development) so reset links can still be tested.
+if (!string.IsNullOrWhiteSpace(builder.Configuration["Smtp:Host"]))
+    builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
+else
+    builder.Services.AddSingleton<IEmailSender, LogEmailSender>();
 
 // Services (Business layer)
 builder.Services.AddScoped<IAuthService, AuthService>();

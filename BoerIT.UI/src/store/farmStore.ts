@@ -15,6 +15,9 @@ interface FarmState {
   setActiveFarm: (farm: Farm | null) => void;
 }
 
+/** Currency of the farm currently open (defaults to ZAR outside a farm) */
+export const useFarmCurrency = () => useFarmStore((s) => s.activeFarm?.currency ?? 'ZAR');
+
 export const useFarmStore = create<FarmState>()((set) => ({
   activeFarm: null,
   setActiveFarm: (farm) => set({ activeFarm: farm }),

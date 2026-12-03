@@ -1,4 +1,7 @@
+'use client';
+
 import { cn } from '@/lib/utils';
+import { useT } from '@/components/PreferencesProvider';
 import { AlertCircle } from 'lucide-react';
 
 interface ErrorMessageProps {
@@ -37,9 +40,10 @@ export function LoadingSpinner({ size = 'md', label }: LoadingSpinnerProps) {
 }
 
 export function PageLoader() {
+  const t = useT();
   return (
     <div className="flex items-center justify-center min-h-[400px]">
-      <LoadingSpinner size="lg" label="Loading..." />
+      <LoadingSpinner size="lg" label={t('common.loading')} />
     </div>
   );
 }

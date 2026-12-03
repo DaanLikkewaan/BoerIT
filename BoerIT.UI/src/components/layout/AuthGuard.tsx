@@ -18,26 +18,42 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/authStore';
+import { isTokenExpired } from '@/lib/auth/token';
+import { useT } from '@/components/PreferencesProvider';
 
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const token = useAuthStore((s) => s.token);
   const router = useRouter();
+  const t = useT();
   const [checking, setChecking] = useState(true);
+  const [hydrated, setHydrated] = useState(false);
+
+  // During React hydration Zustand reports the store's *initial* state (no
+  // token), even though the persisted session is in sessionStorage. Deciding
+  // before the persist middleware has finished would log the user out on every
+  // page refresh, so wait for it first.
+  useEffect(() => {
+    const persist = useAuthStore.persist;
+    const unsubscribe = persist.onFinishHydration(() => setHydrated(true));
+    if (persist.hasHydrated()) setHydrated(true);
+    return unsubscribe;
+  }, []);
 
   useEffect(() => {
-    if (!token) {
+    if (!hydrated) return;
+    if (!token || isTokenExpired(token)) {
       router.replace('/login');
     } else {
       setChecking(false);
     }
-  }, [token, router]);
+  }, [hydrated, token, router]);
 
   if (checking) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-stone-950">
         <div className="flex flex-col items-center gap-3">
           <div className="w-8 h-8 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
-          <p className="text-stone-400 text-sm tracking-wider uppercase">Loading</p>
+          <p className="text-stone-400 text-sm">{t('common.loading')}</p>
         </div>
       </div>
     );

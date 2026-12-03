@@ -12,34 +12,52 @@
 
 import { z } from 'zod';
 
+// Messages are keys from lib/i18n/en.ts, shown in the user's language with
+// useErrorText() from components/PreferencesProvider.
+
+const newPassword = z
+  .string()
+  .min(8, 'v.passwordMin')
+  .regex(/[A-Z]/, 'v.passwordUpper')
+  .regex(/[0-9]/, 'v.passwordNumber');
+
 export const loginSchema = z.object({
-  email: z.string().email('Please enter a valid email address'),
-  password: z.string().min(1, 'Password is required'),
+  email: z.string().email('v.email'),
+  password: z.string().min(1, 'v.passwordRequired'),
 });
 
 export const registerSchema = z.object({
-  firstName: z.string().min(1, 'First name is required').max(100),
-  lastName: z.string().min(1, 'Last name is required').max(100),
-  email: z.string().email('Please enter a valid email address'),
-  password: z
-    .string()
-    .min(8, 'Password must be at least 8 characters')
-    .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
-    .regex(/[0-9]/, 'Password must contain at least one number'),
+  firstName: z.string().min(1, 'v.firstName').max(100),
+  lastName: z.string().min(1, 'v.lastName').max(100),
+  email: z.string().email('v.email'),
+  password: newPassword,
   confirmPassword: z.string(),
 }).refine((d) => d.password === d.confirmPassword, {
-  message: 'Passwords do not match',
+  message: 'v.passwordMatch',
+  path: ['confirmPassword'],
+});
+
+export const forgotPasswordSchema = z.object({
+  email: z.string().email('v.email'),
+});
+
+export const resetPasswordSchema = z.object({
+  password: newPassword,
+  confirmPassword: z.string(),
+}).refine((d) => d.password === d.confirmPassword, {
+  message: 'v.passwordMatch',
   path: ['confirmPassword'],
 });
 
 export const farmSchema = z.object({
-  name: z.string().min(1, 'Farm name is required').max(200),
+  name: z.string().min(1, 'v.farmName').max(200),
   description: z.string().max(1000).optional(),
   location: z.string().max(200).optional(),
   landHectares: z
-    .number({ error: 'Must be a number' })
-    .positive('Land size must be greater than 0')
+    .number({ error: 'v.landHectares' })
+    .positive('v.landHectares')
     .max(1_000_000),
+  currency: z.enum(['ZAR', 'NAD'], { error: 'v.currency' }),
 });
 
 export const livestockGroupSchema = z.object({
@@ -62,6 +80,8 @@ export const generateForecastSchema = z.object({
 // Inferred types — these replace manually written interface definitions for forms
 export type LoginFormData = z.infer<typeof loginSchema>;
 export type RegisterFormData = z.infer<typeof registerSchema>;
+export type ForgotPasswordFormData = z.infer<typeof forgotPasswordSchema>;
+export type ResetPasswordFormData = z.infer<typeof resetPasswordSchema>;
 export type FarmFormData = z.infer<typeof farmSchema>;
 export type LivestockGroupFormData = z.infer<typeof livestockGroupSchema>;
 export type GenerateForecastFormData = z.infer<typeof generateForecastSchema>;

@@ -64,4 +64,36 @@ public class UserRepository(string connectionString) : IUserRepository
         return await conn.ExecuteScalarAsync<bool>(
             "SELECT COUNT(1) FROM users WHERE email = @Email", new { Email = email.ToLower() });
     }
+
+    // ── Password reset tokens ────────────────────────────────────────────────
+
+    public async Task CreatePasswordResetTokenAsync(Guid userId, string tokenHash, DateTime expiresAt)
+    {
+        using var conn = CreateConnection();
+        await conn.ExecuteAsync(
+            """
+            INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
+            VALUES (@Id, @UserId, @TokenHash, @ExpiresAt)
+            """,
+            new { Id = Guid.NewGuid(), UserId = userId, TokenHash = tokenHash, ExpiresAt = expiresAt });
+    }
+
+    public async Task<Guid?> GetUserIdForValidResetTokenAsync(string tokenHash)
+    {
+        using var conn = CreateConnection();
+        return await conn.QuerySingleOrDefaultAsync<Guid?>(
+            """
+            SELECT user_id FROM password_reset_tokens
+            WHERE token_hash = @TokenHash AND used_at IS NULL AND expires_at > NOW()
+            """,
+            new { TokenHash = tokenHash });
+    }
+
+    public async Task InvalidatePasswordResetTokensAsync(Guid userId)
+    {
+        using var conn = CreateConnection();
+        await conn.ExecuteAsync(
+            "UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = @UserId AND used_at IS NULL",
+            new { UserId = userId });
+    }
 }

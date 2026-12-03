@@ -48,11 +48,12 @@ public class ForecastService(
 
         // Run the year-by-year model
         var herdState = BuildInitialHerdState(livestockGroups);
+        var costs = OperatingCostModel.From(paramDict, herdState.Values.Sum());
 
         for (int i = 0; i < forecastYears; i++)
         {
             int year = forecast.BaseYear + i;
-            var (yearResult, nextHerdState) = SimulateYear(year, herdState, paramDict);
+            var (yearResult, nextHerdState) = SimulateYear(year, herdState, paramDict, costs);
             forecast.Years.Add(yearResult);
             herdState = nextHerdState;
         }
@@ -84,118 +85,80 @@ public class ForecastService(
     /// TODO: Expand each section as production model details are confirmed:
     ///   - Reproduction rates per species/category
     ///   - Offtake targets (lambs, tollies, ox, old ewes, old cows)
-    ///   - Feed cost models (hay, lick, grazing capacity)
-    ///   - Labour cost model
-    ///   - Veterinary cost model
-    ///   - Market price per kg / per head
+    ///   - Grazing capacity / hay
     /// </summary>
     private static (ForecastYear year, Dictionary<string, int> nextHerdState) SimulateYear(
         int year,
         Dictionary<string, int> herdState,
-        Dictionary<string, string> paramDict)
+        Dictionary<string, string> paramDict,
+        OperatingCostModel costs)
     {
         var lineItems = new List<ForecastLineItem>();
         var nextHerd = new Dictionary<string, int>(herdState);
 
         // ── Cattle production ─────────────────────────────────────────────
+        // Tollies already on the farm are sold during the year. Calves born this
+        // year are weaned and most are sold the same year at the sale weight;
+        // the rest are kept and sold the following year (they become next year's
+        // tollies on hand). This gives a cow-only farm income from year one.
+
+        var tollySaleWeightKg = GetDecimalParam(paramDict, "cattle_tolly_sale_weight_kg", 230m);
+        var tollyPricePerKg = GetDecimalParam(paramDict, "cattle_tolly_price_per_kg", 37m);
+        var tollySalePrice = Math.Round(tollySaleWeightKg * tollyPricePerKg, 2);
 
         var cowCount = herdState.GetValueOrDefault("cattle_cow", 0);
         var calvingRate = GetDecimalParam(paramDict, "cattle_calving_rate_pct", 85m) / 100m;
-        var calvesborn = (int)(cowCount * calvingRate);
         var calfMortality = GetDecimalParam(paramDict, "cattle_calf_mortality_pct", 3m) / 100m;
-        var calvesAlive = (int)(calvesborn * (1 - calfMortality));
+        var calvesAlive = (int)(cowCount * calvingRate * (1 - calfMortality));
+        var calvesSoldShare = Math.Clamp(GetDecimalParam(paramDict, "cattle_calves_sold_pct", 80m), 0m, 100m) / 100m;
+        var calvesSold = (int)Math.Round(calvesAlive * calvesSoldShare);
 
-        // Offtake: tollies sold at ~18 months — approximated as half of prior year calves
-        var tolliesAvailable = herdState.GetValueOrDefault("cattle_tolly", 0);
-        var tollySalePrice = GetDecimalParam(paramDict, "cattle_tolly_price_per_head", 8500m);
-        var tolliesSold = (int)(tolliesAvailable * 0.8m); // sell 80% of available tollies
+        var tolliesOnHand = herdState.GetValueOrDefault("cattle_tolly", 0);
+        lineItems.AddIfAny(SaleLine("Cattle Sales", "tolliesOnHand", tolliesOnHand, tollySalePrice, tollySaleWeightKg, tollyPricePerKg));
+        lineItems.AddIfAny(SaleLine("Cattle Sales", "calvesSold", calvesSold, tollySalePrice, tollySaleWeightKg, tollyPricePerKg));
 
-        if (tolliesSold > 0)
-        {
-            lineItems.Add(new ForecastLineItem
-            {
-                Id = Guid.NewGuid(),
-                Category = "Cattle Sales",
-                Description = "Tollies sold",
-                Quantity = tolliesSold,
-                UnitPrice = tollySalePrice,
-                Amount = tolliesSold * tollySalePrice,
-                Type = "income"
-            });
-        }
-
-        // Update herd: new calves become next year's tollies
-        nextHerd["cattle_tolly"] = calvesAlive;
+        nextHerd["cattle_tolly"] = calvesAlive - calvesSold;
 
         // ── Sheep production ──────────────────────────────────────────────
+        // Same pattern: lambs on hand are sold this year, and most lambs born
+        // this year are sold the same year.
+
+        var lambSaleWeightKg = GetDecimalParam(paramDict, "sheep_lamb_sale_weight_kg", 40m);
+        var lambPricePerKg = GetDecimalParam(paramDict, "sheep_lamb_price_per_kg", 30m);
+        var lambSalePrice = Math.Round(lambSaleWeightKg * lambPricePerKg, 2);
 
         var eweCount = herdState.GetValueOrDefault("sheep_ewe", 0);
         var lambingRate = GetDecimalParam(paramDict, "sheep_lambing_rate_pct", 90m) / 100m;
-        var lambsMortality = GetDecimalParam(paramDict, "sheep_lamb_mortality_pct", 5m) / 100m;
-        var lambsAlive = (int)(eweCount * lambingRate * (1 - lambsMortality));
+        var lambMortality = GetDecimalParam(paramDict, "sheep_lamb_mortality_pct", 5m) / 100m;
+        var lambsAlive = (int)(eweCount * lambingRate * (1 - lambMortality));
+        var lambsSoldShare = Math.Clamp(GetDecimalParam(paramDict, "sheep_lambs_sold_pct", 70m), 0m, 100m) / 100m;
+        var lambsSold = (int)Math.Round(lambsAlive * lambsSoldShare);
 
-        var lambSalePrice = GetDecimalParam(paramDict, "sheep_lamb_price_per_head", 1200m);
-        var lambsSold = (int)(lambsAlive * 0.7m); // sell 70% of lambs
-
-        if (lambsSold > 0)
-        {
-            lineItems.Add(new ForecastLineItem
-            {
-                Id = Guid.NewGuid(),
-                Category = "Sheep Sales",
-                Description = "Lambs sold",
-                Quantity = lambsSold,
-                UnitPrice = lambSalePrice,
-                Amount = lambsSold * lambSalePrice,
-                Type = "income"
-            });
-        }
+        var lambsOnHand = herdState.GetValueOrDefault("sheep_lamb", 0);
+        lineItems.AddIfAny(SaleLine("Sheep Sales", "lambsOnHand", lambsOnHand, lambSalePrice, lambSaleWeightKg, lambPricePerKg));
+        lineItems.AddIfAny(SaleLine("Sheep Sales", "lambsSold", lambsSold, lambSalePrice, lambSaleWeightKg, lambPricePerKg));
 
         nextHerd["sheep_lamb"] = lambsAlive - lambsSold;
 
         // ── Operating costs ───────────────────────────────────────────────
+        // Feed, lick and vet are captured as farm totals per month or quarter,
+        // converted to an annual cost per animal on the base-year herd, and then
+        // scaled by each year's head count. Labour is a monthly wage × 12.
 
-        var totalAnimalUnits = CalculateTotalAnimalUnits(herdState);
-        var feedCostPerAU = GetDecimalParam(paramDict, "feed_cost_per_animal_unit", 1200m);
-        var feedCost = totalAnimalUnits * feedCostPerAU;
+        var headCount = herdState.Values.Sum();
 
-        lineItems.Add(new ForecastLineItem
-        {
-            Id = Guid.NewGuid(),
-            Category = "Feed & Grazing",
-            Description = "Feed and supplemental lick costs",
-            Quantity = totalAnimalUnits,
-            UnitPrice = feedCostPerAU,
-            Amount = feedCost,
-            Type = "expense"
-        });
-
-        var workerCount = GetDecimalParam(paramDict, "worker_count", 2m);
-        var labourCostPerWorker = GetDecimalParam(paramDict, "labour_cost_per_worker_annual", 72000m);
-        var labourCost = workerCount * labourCostPerWorker;
+        lineItems.Add(PerAnimalCost("Feed", "feed", costs.Feed, headCount));
+        lineItems.Add(PerAnimalCost("Lick", "lick", costs.Lick, headCount));
+        lineItems.Add(PerAnimalCost("Veterinary", "vet", costs.Vet, headCount));
 
         lineItems.Add(new ForecastLineItem
         {
             Id = Guid.NewGuid(),
             Category = "Labour",
-            Description = "Annual farm labour costs",
-            Quantity = workerCount,
-            UnitPrice = labourCostPerWorker,
-            Amount = labourCost,
-            Type = "expense"
-        });
-
-        var vetCostPerAU = GetDecimalParam(paramDict, "vet_cost_per_animal_unit", 150m);
-        var vetCost = totalAnimalUnits * vetCostPerAU;
-
-        lineItems.Add(new ForecastLineItem
-        {
-            Id = Guid.NewGuid(),
-            Category = "Veterinary",
-            Description = "Veterinary and health costs",
-            Quantity = totalAnimalUnits,
-            UnitPrice = vetCostPerAU,
-            Amount = vetCost,
+            Description = Describe(new { k = "labour", n = costs.WorkerCount, m = costs.LabourMonthlyPerWorker }),
+            Quantity = costs.WorkerCount,
+            UnitPrice = costs.LabourAnnualPerWorker,
+            Amount = costs.LabourAnnualTotal,
             Type = "expense"
         });
 
@@ -218,31 +181,52 @@ public class ForecastService(
     }
 
     /// <summary>
-    /// Calculates total animal units (AU) from herd state.
-    /// Standard AU conversions: cow=1.0, bull=1.5, tolly=0.5, heifer=0.75
-    ///                          ewe=0.15, ram=0.2, lamb=0.08
+    /// Builds an expense line for a cost that is entered per month/quarter and
+    /// charged per animal. With no animals on the books the full annual amount is used.
     /// </summary>
-    private static decimal CalculateTotalAnimalUnits(Dictionary<string, int> herd)
+    private static ForecastLineItem PerAnimalCost(string category, string key, PeriodCost cost, int headCount)
     {
-        var auFactors = new Dictionary<string, decimal>
-        {
-            ["cattle_cow"]    = 1.0m,
-            ["cattle_bull"]   = 1.5m,
-            ["cattle_tolly"]  = 0.5m,
-            ["cattle_heifer"] = 0.75m,
-            ["sheep_ewe"]     = 0.15m,
-            ["sheep_ram"]     = 0.20m,
-            ["sheep_lamb"]    = 0.08m,
-            ["sheep_hogget"]  = 0.12m
-        };
+        var amount = cost.PerAnimalAnnual is { } perAnimal
+            ? Math.Round(perAnimal * headCount, 2)
+            : cost.AnnualTotal;
 
-        return herd.Sum(kvp =>
-            kvp.Value * auFactors.GetValueOrDefault(kvp.Key, 0.1m));
+        return new ForecastLineItem
+        {
+            Id = Guid.NewGuid(),
+            Category = category,
+            Description = Describe(new { k = "periodCost", c = key, amt = cost.Amount, p = cost.Period, pa = cost.PerAnimalAnnual is { } pa ? Math.Round(pa, 2) : (decimal?)null }),
+            Quantity = cost.PerAnimalAnnual is null ? 1 : headCount,
+            UnitPrice = Math.Round(cost.PerAnimalAnnual ?? cost.AnnualTotal, 2),
+            Amount = amount,
+            Type = "expense"
+        };
     }
+
+
+    /// <summary>
+    /// Line descriptions are stored as small JSON objects ({"k": key, ...values})
+    /// rather than English sentences, so the UI can show them in the user's
+    /// language and currency — and switching language also updates old forecasts.
+    /// </summary>
+    private static string Describe(object details) =>
+        System.Text.Json.JsonSerializer.Serialize(details);
+
+    private static ForecastLineItem SaleLine(
+        string category, string key, int quantity, decimal pricePerHead, decimal weightKg, decimal pricePerKg) => new()
+    {
+        Id = Guid.NewGuid(),
+        Category = category,
+        Description = Describe(new { k = key, kg = weightKg, ppk = pricePerKg }),
+        Quantity = quantity,
+        UnitPrice = pricePerHead,
+        Amount = quantity * pricePerHead,
+        Type = "income"
+    };
 
     private static decimal GetDecimalParam(Dictionary<string, string> paramDict, string key, decimal defaultValue)
     {
-        if (paramDict.TryGetValue(key, out var raw) && decimal.TryParse(raw, out var val))
+        if (paramDict.TryGetValue(key, out var raw) &&
+            decimal.TryParse(raw, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var val))
             return val;
         return defaultValue;
     }
@@ -251,5 +235,60 @@ public class ForecastService(
     {
         if (!await farmRepository.BelongsToUserAsync(farmId, userId))
             throw new UnauthorizedAccessException("Farm does not belong to the current user.");
+    }
+}
+
+/// <summary>A farm-wide cost entered per month or per quarter.</summary>
+public record PeriodCost(decimal Amount, string Period, decimal? PerAnimalAnnual)
+{
+    public decimal AnnualTotal => Amount * (Period == "quarter" ? 4 : 12);
+}
+
+/// <summary>
+/// Operating-cost inputs and the values derived from them. Mirrors
+/// <c>BoerIT.UI/src/lib/calculations.ts</c>, which shows the same figures in the UI.
+/// </summary>
+public record OperatingCostModel(
+    PeriodCost Feed,
+    PeriodCost Lick,
+    PeriodCost Vet,
+    decimal WorkerCount,
+    decimal LabourMonthlyPerWorker)
+{
+    public decimal LabourAnnualPerWorker => LabourMonthlyPerWorker * 12;
+    public decimal LabourAnnualTotal => LabourAnnualPerWorker * WorkerCount;
+
+    public static OperatingCostModel From(Dictionary<string, string> p, int baseHeadCount) => new(
+        Period(p, "feed", 5000m, baseHeadCount),
+        Period(p, "lick", 3000m, baseHeadCount),
+        Period(p, "vet", 4000m, baseHeadCount, "quarter"),
+        Decimal(p, "worker_count", 2m),
+        Decimal(p, "labour_cost_per_worker_monthly", 6000m));
+
+    private static PeriodCost Period(
+        Dictionary<string, string> p, string prefix, decimal defaultAmount, int baseHeadCount, string defaultPeriod = "month")
+    {
+        var amount = Decimal(p, $"{prefix}_cost_amount", defaultAmount);
+        var period = p.TryGetValue($"{prefix}_cost_period", out var raw) && raw == "quarter" ? "quarter"
+                   : p.ContainsKey($"{prefix}_cost_period") ? "month"
+                   : defaultPeriod;
+        var annual = amount * (period == "quarter" ? 4 : 12);
+        // Kept unrounded so that, for the base herd, per-animal × head count adds back up exactly
+        decimal? perAnimal = baseHeadCount > 0 ? annual / baseHeadCount : null;
+        return new PeriodCost(amount, period, perAnimal);
+    }
+
+    private static decimal Decimal(Dictionary<string, string> p, string key, decimal fallback) =>
+        p.TryGetValue(key, out var raw) &&
+        decimal.TryParse(raw, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var v)
+            ? v : fallback;
+}
+
+internal static class LineItemListExtensions
+{
+    /// <summary>Adds a sale line only when something was actually sold.</summary>
+    public static void AddIfAny(this List<ForecastLineItem> items, ForecastLineItem item)
+    {
+        if (item.Quantity > 0) items.Add(item);
     }
 }

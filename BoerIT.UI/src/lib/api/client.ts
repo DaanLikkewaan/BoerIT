@@ -50,8 +50,9 @@ async function request<T>(
     headers,
   });
 
-  // Handle 401 globally — token is expired or invalid
-  if (response.status === 401) {
+  // Handle 401 globally — token is expired or invalid. Only when a token was
+  // sent: a 401 from the sign-in form just means a wrong password.
+  if (response.status === 401 && token) {
     removeToken();
     window.location.href = '/login';
     throw new ApiError(401, 'Session expired. Please log in again.');

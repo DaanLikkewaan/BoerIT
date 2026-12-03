@@ -20,6 +20,18 @@
     "Audience": "BoerIT",
     "ExpiryMinutes": "60"
   },
+  "App": {
+    // Where the website runs; used to build the link in password-reset emails.
+    "PublicUrl": "http://localhost:3001"
+  },
+  // Optional. Leave out locally: reset emails are then written to the API log instead.
+  // "Smtp": {
+  //   "Host": "smtp.example.com",
+  //   "Port": 587,
+  //   "Username": "...",
+  //   "Password": "...",
+  //   "From": "BoerIT <no-reply@example.com>"
+  // },
   "Cors": {
     // Must include the port the frontend actually runs on (see BoerIT.UI/package.json).
     "AllowedOrigins": "http://localhost:3000,http://localhost:3001"
