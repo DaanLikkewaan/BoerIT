@@ -13,7 +13,7 @@
                             <Prefix>-ui              Node 22   (production website)
       PostgreSQL server     <Prefix>-db              Flexible Server, Burstable B1ms, 32 GB
                             databases boerit_beta and boerit_prod are created by the
-                            API itself on first start (DbUp)
+                            deployment pipeline's DbUp migration step on first deploy
       Deployment identity   <Prefix>-github-deploy   lets GitHub Actions deploy, with no
                             stored password, only from the `beta` and `production`
                             GitHub environments, and only into this resource group
@@ -219,6 +219,7 @@ foreach ($stage in $apps.Keys) {
     $lines.Add("== GitHub: Settings > Environments > $stage ==")
     $lines.Add('-- Environment variables --')
     $lines.Add("AZURE_RESOURCE_GROUP   = $resourceGroup")
+    $lines.Add("DB_SERVER_NAME         = $dbServer")
     $lines.Add("API_APP_NAME           = $($a.Api)")
     $lines.Add("UI_APP_NAME            = $($a.Ui)")
     $lines.Add("API_URL                = $($a.ApiUrl)")

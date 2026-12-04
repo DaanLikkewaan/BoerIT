@@ -1,17 +1,23 @@
-# CI — build and type-check on every feature branch and on develop.
+# CI — proves a change builds and its database migrations apply, before it is
+# merged towards beta.
 #
-# Branch flow:  feature/* ──► develop ──► beta ──► main
-#                 (CI)         (CI)      (deploy    (deploy
-#                                         beta)      production)
+# Branch flow:
 #
-# Deployments live in deploy.yml. This workflow only proves the code builds, so
-# a broken change is caught before it is merged towards beta.
+#   feature/<name> ─┐
+#   bugfix/<name>  ─┴─► develop ──► beta ──► main
+#        (CI)            (CI,        (deploys   (deploys
+#                        test        beta)      production)
+#                        locally)
+#
+# Runs on a push to any branch except beta and main (those two are built by
+# deploy.yml instead), and on every pull request into develop, beta or main.
+# Deployments live in deploy.yml.
 
 name: CI
 
 on:
   push:
-    branches: ['feature/**', 'develop']
+    branches-ignore: ['beta', 'main']
   pull_request:
     branches: ['develop', 'beta', 'main']
 
@@ -23,9 +29,51 @@ permissions:
   contents: read
 
 jobs:
-  api:
-    name: API (.NET)
+  # A pull request must follow the flow: work goes into develop, only develop
+  # goes into beta, and only beta goes into main. Make this job a required
+  # status check (docs/deployment.md, step 8) and GitHub will refuse to merge
+  # a pull request that skips a stage.
+  branch-flow:
+    name: Branch flow
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    steps:
+      - name: Check source and target branch
+        env:
+          SOURCE: ${{ github.head_ref }}
+          TARGET: ${{ github.base_ref }}
+        run: |
+          case "$TARGET" in
+            main)    allowed="beta" ;;
+            beta)    allowed="develop" ;;
+            develop) allowed="any branch except beta and main"
+                     if [ "$SOURCE" != "beta" ] && [ "$SOURCE" != "main" ]; then exit 0; fi ;;
+          esac
+          if [ "$SOURCE" = "$allowed" ]; then
+            echo "OK: $SOURCE → $TARGET"
+            exit 0
+          fi
+          echo "::error::$SOURCE cannot be merged into $TARGET. Only $allowed may be merged into $TARGET."
+          exit 1
+
+  api:
+    name: API (.NET) and migrations
+    runs-on: ubuntu-latest
+
+    # A throwaway PostgreSQL, the same major version as Azure, to apply the
+    # migrations to from scratch. A broken script fails here, not in beta.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v4
 
@@ -35,6 +83,21 @@ jobs:
 
       - name: Build
         run: dotnet build BoerIT.Server/BoerIT.Server.slnx --configuration Release
+
+      - name: Apply migrations to an empty database
+        run: dotnet BoerIT.Server/BoerIT.DbUp/bin/Release/net10.0/BoerIT.DbUp.dll
+        env:
+          BOERIT_DB_CONNECTION: Host=localhost;Port=5432;Database=boerit_ci;Username=postgres;Password=ci-only-password
+
+      # Running again must find nothing to do: proves every script was recorded
+      # in DbUp's journal, so a later deployment never runs one twice.
+      - name: Re-run migrations (must be a no-op)
+        run: |
+          out=$(dotnet BoerIT.Server/BoerIT.DbUp/bin/Release/net10.0/BoerIT.DbUp.dll)
+          echo "$out"
+          echo "$out" | grep -q "No new scripts need to be executed"
+        env:
+          BOERIT_DB_CONNECTION: Host=localhost;Port=5432;Database=boerit_ci;Username=postgres;Password=ci-only-password
 
   ui:
     name: UI (Next.js)

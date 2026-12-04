@@ -28,7 +28,14 @@ var jwtSecret = builder.Configuration["Jwt:Secret"]
 
 // ── Database Migrations (DbUp) ────────────────────────────────────────────────
 
-DatabaseRunner.RunMigrations(connectionString);
+// Locally the API brings its own database up to date on startup. In Azure the
+// deployment pipeline runs the migrations as a separate step before deploying
+// (and sets Database:MigrateOnStartup to false), so a failing migration stops
+// the release while the previous version keeps running.
+if (builder.Configuration.GetValue("Database:MigrateOnStartup", defaultValue: true))
+{
+    DatabaseRunner.RunMigrations(connectionString);
+}
 
 // ── Dependency Injection ──────────────────────────────────────────────────────
 

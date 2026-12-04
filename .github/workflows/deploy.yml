@@ -1,17 +1,24 @@
 # Deploy — push to `beta` deploys the beta environment, push to `main` deploys
 # production. Nothing else deploys.
 #
-# Each run builds both apps, signs in to Azure without a stored password
-# (OpenID Connect: GitHub vouches for this repo and environment, Azure trusts
-# that), pushes the app settings, deploys the API then the UI, and finally
-# checks that both answer.
+# Each run:
+#   1. builds the API, the database migrator and the website
+#   2. signs in to Azure without a stored password (OpenID Connect: GitHub
+#      vouches for this repo and environment, Azure trusts that)
+#   3. runs the DbUp migrations against the environment's database; if a
+#      script fails, the run stops here and the previous version stays live
+#   4. pushes the app settings, deploys the API, then the website
+#   5. checks that both answer
 #
 # Everything environment-specific comes from the GitHub *environment* the job
 # runs in — `beta` or `production` — so the two can never cross wires.
 #
-#   Repository secrets (shared):     AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
-#   Environment variables:           AZURE_RESOURCE_GROUP, API_APP_NAME, UI_APP_NAME, API_URL, UI_URL
-#   Environment secrets:             DB_CONNECTION_STRING, JWT_SECRET, DEMO_USERS
+#   Repository secrets (shared):  AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+#   Environment variables:        AZURE_RESOURCE_GROUP, DB_SERVER_NAME, API_APP_NAME,
+#                                 UI_APP_NAME, API_URL, UI_URL
+#                                 optional: SMTP_FROM, SMTP_PORT
+#   Environment secrets:          DB_CONNECTION_STRING, JWT_SECRET, DEMO_USERS
+#                                 optional: SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD
 #
 # docs/deployment.md explains how to create all of these.
 
@@ -45,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # ── Build the API ──────────────────────────────────────────────────────
+      # ── Build the API and the migrator ─────────────────────────────────────
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
@@ -55,6 +62,12 @@ jobs:
           dotnet publish BoerIT.Server/BoerIT.Server/BoerIT.Server.csproj
           --configuration Release
           --output ${{ runner.temp }}/api
+
+      - name: Publish database migrator
+        run: >
+          dotnet publish BoerIT.Server/BoerIT.DbUp/BoerIT.DbUp.csproj
+          --configuration Release
+          --output ${{ runner.temp }}/dbup
 
       # ── Build the UI ───────────────────────────────────────────────────────
       - uses: actions/setup-node@v4
@@ -96,6 +109,36 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      # ── Database migrations (DbUp) ─────────────────────────────────────────
+      # The database only admits Azure services, so this runner is let in for
+      # the length of the migration and shut out again straight after — even
+      # when the migration fails.
+      - name: Open database firewall for this runner
+        id: firewall
+        run: |
+          ip=$(curl -s --fail --max-time 20 https://api.ipify.org)
+          echo "Runner address: $ip"
+          az postgres flexible-server firewall-rule create \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --name "${{ vars.DB_SERVER_NAME }}" \
+            --rule-name "github-run-${{ github.run_id }}-${{ github.run_attempt }}" \
+            --start-ip-address "$ip" --end-ip-address "$ip" \
+            --output none
+
+      - name: Run database migrations
+        run: dotnet ${{ runner.temp }}/dbup/BoerIT.DbUp.dll
+        env:
+          BOERIT_DB_CONNECTION: ${{ secrets.DB_CONNECTION_STRING }}
+
+      - name: Close database firewall
+        if: always() && steps.firewall.outcome != 'skipped'
+        run: |
+          az postgres flexible-server firewall-rule delete \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --name "${{ vars.DB_SERVER_NAME }}" \
+            --rule-name "github-run-${{ github.run_id }}-${{ github.run_attempt }}" \
+            --yes --output none || echo "::warning::Firewall rule was not removed; delete it in the portal."
+
       # ── Configure ──────────────────────────────────────────────────────────
       # Settings are written from a file so values containing quotes or spaces
       # (the DEMO_USERS JSON especially) survive intact. The file is deleted
@@ -105,6 +148,12 @@ jobs:
           DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           DEMO_USERS: ${{ secrets.DEMO_USERS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ vars.SMTP_FROM }}
+          SMTP_PORT: ${{ vars.SMTP_PORT }}
+          UI_URL: ${{ vars.UI_URL }}
           ASPNET_ENV: ${{ github.ref_name == 'main' && 'Production' || 'Beta' }}
         run: |
           settings=$(mktemp)
@@ -112,19 +161,36 @@ jobs:
             --arg cs "$DB_CONNECTION_STRING" \
             --arg jwt "$JWT_SECRET" \
             --arg demo "${DEMO_USERS:-[]}" \
-            --arg cors "${{ vars.UI_URL }}" \
+            --arg ui "$UI_URL" \
             --arg env "$ASPNET_ENV" \
+            --arg smtpHost "$SMTP_HOST" \
+            --arg smtpUser "$SMTP_USERNAME" \
+            --arg smtpPass "$SMTP_PASSWORD" \
+            --arg smtpFrom "$SMTP_FROM" \
+            --arg smtpPort "${SMTP_PORT:-587}" \
             '[
-              { name: "ASPNETCORE_ENVIRONMENT",               value: $env,   slotSetting: false },
-              { name: "ConnectionStrings__DefaultConnection", value: $cs,    slotSetting: false },
-              { name: "Jwt__Secret",                          value: $jwt,   slotSetting: false },
-              { name: "Jwt__Issuer",                          value: "BoerIT", slotSetting: false },
-              { name: "Jwt__Audience",                        value: "BoerIT", slotSetting: false },
-              { name: "Jwt__ExpiryMinutes",                   value: "480",  slotSetting: false },
-              { name: "Cors__AllowedOrigins",                 value: $cors,  slotSetting: false },
-              { name: "Auth__AllowRegistration",              value: "false", slotSetting: false },
-              { name: "DemoUsers",                            value: $demo,  slotSetting: false }
-            ]' > "$settings"
+              { name: "ASPNETCORE_ENVIRONMENT",               value: $env },
+              { name: "ConnectionStrings__DefaultConnection", value: $cs },
+              { name: "Database__MigrateOnStartup",           value: "false" },
+              { name: "Jwt__Secret",                          value: $jwt },
+              { name: "Jwt__Issuer",                          value: "BoerIT" },
+              { name: "Jwt__Audience",                        value: "BoerIT" },
+              { name: "Jwt__ExpiryMinutes",                   value: "480" },
+              { name: "Cors__AllowedOrigins",                 value: $ui },
+              { name: "App__PublicUrl",                       value: $ui },
+              { name: "Auth__AllowRegistration",              value: "false" },
+              { name: "DemoUsers",                            value: $demo }
+            ]
+            # Password-reset emails: only when an SMTP server is configured.
+            # Without one, the API writes reset emails to its log instead.
+            + (if $smtpHost == "" then [] else [
+              { name: "Smtp__Host",     value: $smtpHost },
+              { name: "Smtp__Port",     value: $smtpPort },
+              { name: "Smtp__Username", value: $smtpUser },
+              { name: "Smtp__Password", value: $smtpPass },
+              { name: "Smtp__From",     value: $smtpFrom }
+            ] end)
+            | map(. + { slotSetting: false })' > "$settings"
           az webapp config appsettings set \
             --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
             --name "${{ vars.API_APP_NAME }}" \
@@ -146,8 +212,8 @@ jobs:
             --output none
 
       # ── Deploy ─────────────────────────────────────────────────────────────
-      # API first: the UI is useless without it, and the API's startup runs the
-      # database migrations and provisions the demo users.
+      # API first: the UI is useless without it. The API provisions the demo
+      # users on startup.
       - name: Deploy API
         uses: azure/webapps-deploy@v3
         with:
