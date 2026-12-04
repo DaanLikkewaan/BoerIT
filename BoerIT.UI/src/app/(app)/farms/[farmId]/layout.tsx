@@ -24,12 +24,14 @@ import { farmsApi } from '@/lib/api/farms';
 import { useFarmStore } from '@/store/farmStore';
 import { PageLoader, ErrorMessage } from '@/components/ui/Feedback';
 import { cn } from '@/lib/utils';
+import { useT } from '@/components/PreferencesProvider';
 import type { Farm } from '@/types/farm';
 
 export default function FarmLayout({ children }: { children: React.ReactNode }) {
   const { farmId } = useParams<{ farmId: string }>();
   const pathname = usePathname();
   const setActiveFarm = useFarmStore((s) => s.setActiveFarm);
+  const t = useT();
 
   const { data: farm, isLoading, error } = useSWR<Farm>(
     farmId ? `farm-${farmId}` : null,
@@ -42,19 +44,19 @@ export default function FarmLayout({ children }: { children: React.ReactNode }) 
   }, [farm, setActiveFarm]);
 
   if (isLoading) return <PageLoader />;
-  if (error || !farm) return <ErrorMessage message="Farm not found or access denied." />;
+  if (error || !farm) return <ErrorMessage message={t('farms.notFound')} />;
 
   const tabs = [
-    { href: `/farms/${farmId}`,            label: 'Overview',   icon: LayoutGrid },
-    { href: `/farms/${farmId}/parameters`, label: 'Parameters', icon: Settings },
-    { href: `/farms/${farmId}/forecast`,   label: 'Forecast',   icon: TrendingUp },
+    { href: `/farms/${farmId}`,            label: t('farm.tab.overview'), icon: LayoutGrid },
+    { href: `/farms/${farmId}/parameters`, label: t('farm.tab.setup'), icon: Settings },
+    { href: `/farms/${farmId}/forecast`,   label: t('farm.tab.forecast'), icon: TrendingUp },
   ];
 
   return (
     <div>
       {/* Breadcrumb */}
-      <nav className="flex items-center gap-1.5 text-xs text-stone-500 mb-6">
-        <Link href="/farms" className="hover:text-stone-300 transition-colors">My Farms</Link>
+      <nav className="flex items-center gap-1.5 text-sm text-stone-400 mb-4">
+        <Link href="/farms" className="hover:text-white underline-offset-2 hover:underline transition-colors">{t('nav.farms')}</Link>
         <ChevronRight className="w-3 h-3" />
         <span className="text-stone-300">{farm.name}</span>
       </nav>
@@ -62,7 +64,7 @@ export default function FarmLayout({ children }: { children: React.ReactNode }) 
       {/* Farm name + sub-tabs */}
       <div className="mb-8">
         <h1 className="text-2xl font-semibold text-white mb-4">{farm.name}</h1>
-        <div className="flex gap-1 border-b border-stone-800 -mb-px">
+        <div className="flex gap-1 border-b border-stone-800 -mb-px overflow-x-auto">
           {tabs.map(({ href, label, icon: Icon }) => {
             const active = pathname === href;
             return (
@@ -70,10 +72,10 @@ export default function FarmLayout({ children }: { children: React.ReactNode }) 
                 key={href}
                 href={href}
                 className={cn(
-                  'inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors',
+                  'inline-flex items-center gap-2 px-4 py-3 text-base font-medium border-b-2 -mb-px transition-colors whitespace-nowrap',
                   active
                     ? 'border-amber-500 text-amber-400'
-                    : 'border-transparent text-stone-400 hover:text-white hover:border-stone-600'
+                    : 'border-transparent text-stone-300 hover:text-white hover:border-stone-600'
                 )}
               >
                 <Icon className="w-4 h-4" />

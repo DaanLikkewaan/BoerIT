@@ -1,20 +1,16 @@
 /**
  * app/layout.tsx — Root Layout
  *
- * WHY A ROOT LAYOUT?
- * In Next.js App Router, every page is wrapped by the nearest layout.tsx.
- * This root layout applies to the entire app. It's the right place to:
- *   - Set the <html> and <body> attributes
- *   - Import global CSS (including Tailwind's base styles)
- *   - Load fonts
- *   - Mount providers (toast notifications, etc.)
- *
- * Child layouts (like the app shell) are nested inside this automatically.
+ * Applies to every page: global CSS, fonts, and the user's language and
+ * light/dark choice. Both choices are read from cookies here so the first
+ * paint is already in the right language and colours.
  */
 
 import type { Metadata } from 'next';
+import { cookies } from 'next/headers';
 import { Geist, Geist_Mono } from 'next/font/google';
-import { Toaster } from 'sonner';
+import { PreferencesProvider } from '@/components/PreferencesProvider';
+import { LANG_COOKIE, THEME_COOKIE, parseLang, parseTheme, translate } from '@/lib/i18n';
 import './globals.css';
 
 const geistSans = Geist({
@@ -27,29 +23,25 @@ const geistMono = Geist_Mono({
   subsets: ['latin'],
 });
 
-export const metadata: Metadata = {
-  title: 'BoerIT — Farm Intelligence',
-  description: 'Financial and herd forecasting for South African farms',
-};
+export async function generateMetadata(): Promise<Metadata> {
+  const lang = parseLang((await cookies()).get(LANG_COOKIE)?.value);
+  return {
+    title: `BoerIT — ${translate(lang, 'app.tagline')}`,
+    description: 'Financial and herd forecasting for South African and Namibian farms',
+  };
+}
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  const store = await cookies();
+  const lang = parseLang(store.get(LANG_COOKIE)?.value);
+  const theme = parseTheme(store.get(THEME_COOKIE)?.value);
+
   return (
-    <html lang="en" className="dark">
-      <body className={`${geistSans.variable} ${geistMono.variable} antialiased bg-stone-950 text-white`}>
-        {children}
-        {/*
-          Sonner Toast Provider
-          WHY SONNER? It's the shadcn/ui recommended toast library.
-          Place it once at root level — `toast()` calls anywhere in the app
-          will render notifications through this single portal.
-        */}
-        <Toaster
-          position="bottom-right"
-          theme="dark"
-          toastOptions={{
-            style: { background: '#1c1917', border: '1px solid #292524', color: '#fff' },
-          }}
-        />
+    <html lang={lang} className={theme === 'dark' ? 'dark' : undefined}>
+      <body className={`${geistSans.variable} ${geistMono.variable} font-sans antialiased bg-stone-950 text-white`}>
+        <PreferencesProvider initialLang={lang} initialTheme={theme}>
+          {children}
+        </PreferencesProvider>
       </body>
     </html>
   );

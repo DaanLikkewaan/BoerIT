@@ -34,6 +34,40 @@ public class AuthController(IAuthService authService, IConfiguration configurati
             result.LastName!));
     }
 
+    /// <summary>
+    /// Starts the "forgot password" flow. Always answers 202 Accepted, whether or
+    /// not the email has an account, so the endpoint cannot be used to find out
+    /// who is registered.
+    /// </summary>
+    [HttpPost("forgot-password")]
+    public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordRequest request)
+    {
+        if (!string.IsNullOrWhiteSpace(request.Email))
+            await authService.RequestPasswordResetAsync(request.Email, request.Language ?? "en");
+        return Accepted();
+    }
+
+    /// <summary>
+    /// Sets a new password from a reset link. Errors are codes the UI translates:
+    /// "invalid_token" (unknown, used or expired) or "weak_password".
+    /// </summary>
+    [HttpPost("reset-password")]
+    public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordRequest request)
+    {
+        var result = await authService.ResetPasswordAsync(request.Token, request.NewPassword);
+        if (!result.Success)
+            return BadRequest(new { error = result.Error });
+
+        return Ok(new AuthResponse(
+            result.AccessToken!,
+            result.RefreshToken!,
+            result.ExpiresAt!.Value,
+            result.UserId!.Value,
+            result.Email!,
+            result.FirstName!,
+            result.LastName!));
+    }
+
     [HttpPost("login")]
     public async Task<IActionResult> Login([FromBody] LoginRequest request)
     {

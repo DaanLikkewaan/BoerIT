@@ -30,7 +30,8 @@ public class FarmsController(IFarmService farmService) : AuthenticatedController
             request.Name,
             request.Description,
             request.Location,
-            request.LandHectares);
+            request.LandHectares,
+            request.Currency);
 
         return CreatedAtAction(nameof(GetFarm), new { farmId = farm.Id }, MapToResponse(farm));
     }
@@ -44,7 +45,8 @@ public class FarmsController(IFarmService farmService) : AuthenticatedController
             request.Name,
             request.Description,
             request.Location,
-            request.LandHectares);
+            request.LandHectares,
+            request.Currency);
 
         return Ok(MapToResponse(farm));
     }
@@ -57,5 +59,5 @@ public class FarmsController(IFarmService farmService) : AuthenticatedController
     }
 
     private static FarmResponse MapToResponse(Farm f) =>
-        new(f.Id, f.UserId, f.Name, f.Description, f.Location, f.LandHectares, f.CreatedAt, f.UpdatedAt);
+        new(f.Id, f.UserId, f.Name, f.Description, f.Location, f.LandHectares, f.Currency, f.CreatedAt, f.UpdatedAt);
 }

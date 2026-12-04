@@ -10,4 +10,11 @@ public interface IUserRepository
     Task<User> UpdateAsync(User user);
     Task UpdatePasswordHashAsync(Guid id, string passwordHash);
     Task<bool> ExistsAsync(string email);
+
+    // ── Password reset tokens ────────────────────────────────────────────────
+    Task CreatePasswordResetTokenAsync(Guid userId, string tokenHash, DateTime expiresAt);
+    /// <summary>Returns the user id for an unused, unexpired token, or null.</summary>
+    Task<Guid?> GetUserIdForValidResetTokenAsync(string tokenHash);
+    /// <summary>Marks every outstanding token for the user as used.</summary>
+    Task InvalidatePasswordResetTokensAsync(Guid userId);
 }

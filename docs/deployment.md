@@ -4,11 +4,11 @@ BoerIT runs in two hosted environments, both in Azure **South Africa North**:
 
 | Environment | Deployed from | Who uses it |
 |---|---|---|
-| **beta** | the `beta` branch | you, to check a release before the demo users see it |
-| **production** | the `main` branch | the invited demo users |
+| **beta** | the `beta` branch | you, to check a release before real users see it |
+| **production** | the `main` branch | the invited users |
 
-Both are private: there is no public sign-up. The demo accounts are created
-from a secret list that you keep in GitHub (step 6).
+Both are private: there is no public sign-up. The accounts are created from a
+secret list that you keep in GitHub (step 6).
 
 ## How the pieces fit
 
@@ -20,8 +20,10 @@ GitHub ─ push to beta ──► GitHub Actions ──► beta:        <prefix>
 
 - **Website (Next.js)** and **API (.NET 10)** are separate App Service web apps.
   All four apps share one App Service plan, so you pay for it once.
-- **Database**: one PostgreSQL Flexible Server holding two databases. The API
-  creates its database and runs the migrations on startup.
+- **Database**: one Azure Database for PostgreSQL Flexible Server holding two
+  databases, one per environment.
+- **Migrations**: DbUp. The deployment runs them as their own step, *before*
+  the new API is deployed. See [Database migrations](#database-migrations-dbup).
 - **Deployments** sign in to Azure with OpenID Connect: GitHub vouches for the
   repository and environment, and Azure trusts that. No Azure password is stored
   in GitHub, and the deploy identity can only touch the BoerIT resource group.
@@ -34,15 +36,111 @@ together. See [Costs](#costs) for how to bring that down.
 ## Branches
 
 ```
-feature/<something>  ──►  develop  ──►  beta  ──►  main
-   your work               all merged     deploys     deploys
-   (CI builds)             work, tested   beta        production
-                           locally
-                           (CI builds)
+feature/<name> ─┐
+bugfix/<name>  ─┴─►  develop  ──►  beta  ──►  main
+  one branch per       all finished     deploys     deploys
+  feature or bug       work; tested     beta        production
+  (CI)                 locally (CI)
 ```
 
-You are the only developer, so no pull-request reviews are needed. Merging
-locally and pushing is enough. Each push to `beta` or `main` deploys.
+| Branch | What goes in | What happens on push |
+|---|---|---|
+| `feature/<name>`, `bugfix/<name>` | one feature or one fix, branched from `develop` | CI: build, migrations on a throwaway database, UI type-check |
+| `develop` | finished features and fixes, merged in | CI, as above. You test it locally with `./dev.ps1` |
+| `beta` | only `develop` | deploys **beta** |
+| `main` | only `beta` | deploys **production** |
+
+The two GitHub Actions workflows:
+
+- **`.github/workflows/ci.yml`** runs on every branch except `beta` and `main`,
+  and on every pull request. On a pull request it also checks the branch flow:
+  only `develop` may go into `beta`, only `beta` into `main`, and neither of
+  those back into `develop`.
+- **`.github/workflows/deploy.yml`** runs on a push to `beta` or `main`, and
+  nowhere else.
+
+### Day-to-day flow
+
+```powershell
+# 1. start a feature (or bugfix/<name>) from develop
+git switch develop
+git pull
+git switch -c feature/my-change
+# ... work, commit ...
+git push -u origin feature/my-change      # CI builds it
+
+# 2. finished: into develop, then test locally
+git switch develop
+git merge feature/my-change
+git push                                  # CI builds it
+./dev.ps1                                 # test it on your machine
+
+# 3. release to beta
+git switch beta
+git pull
+git merge develop
+git push                                  # deploys beta; check it
+
+# 4. release to production
+git switch main
+git pull
+git merge beta
+git push                                  # deploys production
+```
+
+You can do steps 2–4 as pull requests on GitHub instead (*Pull requests →
+New*, base `develop` ← compare `feature/my-change`, and so on). Then the
+**Branch flow** check stops a pull request that skips a stage. Step 8 makes
+GitHub enforce it.
+
+> **Never commit straight to `beta` or `main`.** Anything that lands there
+> without going through `develop` first is missing from `develop`, and the next
+> merge drags it along unseen.
+
+---
+
+## Database migrations (DbUp)
+
+The schema lives in `BoerIT.Server/BoerIT.DbUp/Scripts/` as numbered SQL files.
+DbUp runs each one **once**, in name order, and records it in the
+`schemaversions` table of that database. Each script runs in its own
+transaction, so a script that fails part-way is rolled back completely.
+
+**Where migrations run**
+
+| Where | When | How |
+|---|---|---|
+| Your machine | every time the API starts | `Database:MigrateOnStartup` is true by default |
+| CI | every push and pull request | against a fresh PostgreSQL 17 container, twice: the second run must find nothing to do |
+| beta / production | each deployment, **before** the API is deployed | the pipeline runs the `BoerIT.DbUp` console app; the API has `Database__MigrateOnStartup=false` |
+
+If a migration fails during a deployment, the run stops at **Run database
+migrations**. The new API is not deployed, and the previous version keeps
+running.
+
+The database server only admits Azure services. For the migration step, the
+pipeline adds a firewall rule for the GitHub runner's IP address. It removes
+that rule straight after, even when the migration fails.
+
+**Adding a migration**
+
+1. Add a new file to `Scripts/` with the next number, for example
+   `004_add_rainfall.sql`. It is picked up automatically, because the
+   project embeds every `.sql` in that folder.
+2. **Never edit or rename a script that has already reached beta or
+   production.** DbUp will not run it again, so the change would silently never
+   happen there. Write a new script instead.
+3. Keep each change **backwards compatible** for one release: add columns and
+   tables rather than renaming or dropping them in the same release that stops
+   using them. The migration runs a minute or two before the new API goes live,
+   and during that time the old API is still serving requests against the new
+   schema.
+4. Run the API locally (`./dev.ps1`); it applies the script to your local
+   database. To apply migrations without starting the API:
+
+   ```powershell
+   dotnet run --project BoerIT.Server/BoerIT.DbUp -- "Host=localhost;Port=5432;Database=boerit;Username=postgres;Password=..."
+   ```
 
 ---
 
@@ -60,9 +158,9 @@ the first 30 days, plus 12 months of selected free services. That includes a
 PostgreSQL Flexible Server of the B1ms size this setup uses, which can make the
 database free for a year. The App Service plan is not free, so it uses the
 credit and then needs a paid subscription. When the credit runs out, Azure asks
-you to **upgrade to pay-as-you-go**. Do this before your demo date so nothing
+you to **upgrade to pay-as-you-go**. Do this before you rely on it, so nothing
 stops unexpectedly. Free subscriptions also sometimes have no quota for App
-Service in smaller regions. If the setup script reports a quota error, upgrading
+Service in smaller regions. If the setup reports a quota error, upgrading
 usually fixes it.
 
 ### Set a budget alert (do this straight away)
@@ -87,7 +185,9 @@ Close and reopen PowerShell, then:
 az login
 ```
 
-A browser window opens. Sign in with the account from step 1.
+A browser window opens. Sign in with the account from step 1. If you have more
+than one subscription, pick the right one with
+`az account set --subscription "<name or id>"`.
 
 ## Step 3: Choose a prefix
 
@@ -104,10 +204,24 @@ From the repository root:
 ./deploy/azure-setup.ps1 -Prefix boerit-daan
 ```
 
-It shows which subscription it will use and asks for confirmation, then
-creates the resource group, App Service plan, the four web apps, the PostgreSQL
-server and the deployment identity. Allow 10–15 minutes; the database is the
-slow part.
+It shows which subscription it will use and asks for confirmation. Then it
+creates everything listed below. Allow 10–15 minutes; the database is the slow
+part. (Prefer clicking through the portal? [Appendix A](#appendix-a-creating-the-resources-by-hand-in-the-azure-portal)
+does the same by hand.)
+
+| Resource | Name | Settings |
+|---|---|---|
+| Resource group | `rg-<prefix>` | South Africa North |
+| App Service plan | `plan-<prefix>` | Linux, Basic **B1** |
+| Web app: beta API | `<prefix>-api-beta` | .NET 10, Always On, HTTPS only, TLS 1.2+, FTP off |
+| Web app: beta website | `<prefix>-ui-beta` | Node 22 LTS, same settings |
+| Web app: production API | `<prefix>-api` | .NET 10, same settings |
+| Web app: production website | `<prefix>-ui` | Node 22 LTS, same settings |
+| PostgreSQL Flexible Server | `<prefix>-db` | v17, Burstable **B1ms**, 32 GB, admin `boeritadmin`, public access for Azure services only |
+| App registration | `<prefix>-github-deploy` | trusts GitHub environments `beta` and `production` of this repo; **Contributor** on `rg-<prefix>` only |
+
+The databases `boerit_beta` and `boerit_prod` are not created here. The first
+deployment to each environment creates its database (DbUp's `EnsureDatabase`).
 
 At the end it prints every value GitHub needs and saves them to
 `boerit-azure-setup-<prefix>.txt` in your user folder. **That file contains
@@ -117,8 +231,13 @@ delete the file once step 5 is done.
 > If it fails with *runtime not supported*, run `az webapp list-runtimes --os linux`
 > and adjust `DOTNETCORE:10.0` or `NODE:22-lts` near the middle of the script.
 > If it fails with a *quota* error, see step 1, or re-run with
-> `-Location westeurope`. The demo will be a little slower from South Africa,
+> `-Location westeurope`. The site will be a little slower from South Africa,
 > but it will work.
+>
+> **Already ran an older version of this script?** Re-run it. It leaves existing
+> resources alone and prints the new `DB_SERVER_NAME` value (`<prefix>-db`). It
+> generates new JWT secrets in its output, but only paste them into GitHub if
+> you want to sign everybody out.
 
 ## Step 5: Configure GitHub
 
@@ -129,9 +248,11 @@ Open the repository on GitHub, then **Settings**.
 **Secrets and variables → Actions → Repository secrets → New repository secret**.
 Add these three from the setup output:
 
-- `AZURE_CLIENT_ID`
-- `AZURE_TENANT_ID`
-- `AZURE_SUBSCRIPTION_ID`
+| Secret | Value |
+|---|---|
+| `AZURE_CLIENT_ID` | the app registration's *Application (client) ID* |
+| `AZURE_TENANT_ID` | your *Directory (tenant) ID* |
+| `AZURE_SUBSCRIPTION_ID` | your subscription ID |
 
 ### 5b. The two environments
 
@@ -145,14 +266,39 @@ For each environment:
    add only `beta` (for the beta environment) or `main` (for production). This
    stops anything else from deploying there by accident.
 2. **Environment variables → Add variable**, from that environment's section of
-   the setup output: `AZURE_RESOURCE_GROUP`, `API_APP_NAME`, `UI_APP_NAME`,
-   `API_URL`, `UI_URL`.
-3. **Environment secrets → Add secret**: `DB_CONNECTION_STRING`, `JWT_SECRET`,
-   and `DEMO_USERS` (next step).
+   the setup output:
 
-No reviewers are needed on either environment.
+   | Variable | beta example | production example |
+   |---|---|---|
+   | `AZURE_RESOURCE_GROUP` | `rg-boerit-daan` | `rg-boerit-daan` |
+   | `DB_SERVER_NAME` | `boerit-daan-db` | `boerit-daan-db` |
+   | `API_APP_NAME` | `boerit-daan-api-beta` | `boerit-daan-api` |
+   | `UI_APP_NAME` | `boerit-daan-ui-beta` | `boerit-daan-ui` |
+   | `API_URL` | `https://boerit-daan-api-beta.azurewebsites.net` | `https://boerit-daan-api.azurewebsites.net` |
+   | `UI_URL` | `https://boerit-daan-ui-beta.azurewebsites.net` | `https://boerit-daan-ui.azurewebsites.net` |
 
-## Step 6: Create the demo users
+   `DB_SERVER_NAME` is the server's short name, not its `…postgres.database.azure.com`
+   address. The URLs have no trailing slash.
+3. **Environment secrets → Add secret**:
+
+   | Secret | Value |
+   |---|---|
+   | `DB_CONNECTION_STRING` | `Host=<prefix>-db.postgres.database.azure.com;Port=5432;Database=boerit_beta;Username=boeritadmin;Password=…;SSL Mode=Require` (`boerit_prod` for production) |
+   | `JWT_SECRET` | a long random string, **different per environment** |
+   | `DEMO_USERS` | the account list from step 6 |
+
+4. *Optional: password-reset emails.* Without these, a reset email is only
+   written to the API's log, which is fine for beta. For production, add an SMTP
+   server, for example Azure Communication Services Email, SendGrid or Mailgun:
+   secrets `SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and variables
+   `SMTP_FROM` (e.g. `BoerIT <no-reply@yourdomain.co.za>`) and `SMTP_PORT`
+   (defaults to 587).
+
+No reviewers are needed on either environment. If you want to approve every
+production release by hand, add yourself under **Required reviewers** on the
+`production` environment. Each run then waits for your click.
+
+## Step 6: Create the user accounts
 
 `DEMO_USERS` is a JSON list of the people who may sign in to that
 environment:
@@ -167,7 +313,7 @@ environment:
 - Give every person their own account, and a strong password of at least 12
   characters. To generate one in PowerShell:
   `-join ((48..57)+(65..90)+(97..122) | Get-Random -Count 16 | % {[char]$_})`
-- **beta** usually only needs you. **production** holds you plus the demo users.
+- **beta** usually only needs you. **production** holds you plus your users.
 - On every deploy the API creates any missing accounts. It also **resets the
   password** of any account whose password no longer matches the list. To change
   a password, edit the secret and re-run the deployment (*Actions → Deploy → Run
@@ -176,44 +322,51 @@ environment:
   to lock someone out, change their password in the list.
 - Send each person their sign-in details privately, not in a group chat.
 
-## Step 7: Create the branches and deploy
+## Step 7: Deploy
 
-Once the deployment work is merged into `main`:
+The branches `develop`, `beta` and `main` already exist. Once this work has
+gone through the flow (`feature/…` → `develop` → `beta`), the push to `beta`
+triggers the first beta deployment. Watch it under the **Actions** tab on
+GitHub. In order, it:
 
-```powershell
-git switch main
-git pull
-git switch -c develop
-git push -u origin develop
-git switch -c beta
-git push -u origin beta
-```
+1. builds the API, the migrator and the website
+2. signs in to Azure
+3. opens the database firewall for itself, runs the migrations (creating
+   `boerit_beta` the first time), and closes the firewall again
+4. writes the app settings, then deploys the API and the website
+5. checks that `API_URL/health` and `UI_URL/login` answer
 
-Pushing `beta` triggers the first beta deployment. Watch it under the **Actions**
-tab on GitHub. When it is green, open the beta `UI_URL` and sign in with a
-beta demo user.
+When it is green, open the beta `UI_URL` and sign in with a beta user. When
+you're happy, merge `beta` into `main` and push to deploy production.
 
-The first production deployment happens on the next push to `main`. You can
-also start it by hand under *Actions → Deploy → Run workflow* with branch `main`.
+You can re-run a deployment without a new commit under *Actions → Deploy → Run
+workflow*, choosing branch `beta` or `main`.
 
-### Day-to-day release flow
+## Step 8 (recommended): Let GitHub enforce the flow
 
-```powershell
-# finish a feature
-git switch develop
-git merge feature/my-change
-git push                      # CI builds it
+GitHub can refuse direct pushes to `beta` and `main` and require the
+**Branch flow** check, so a merge can't skip a stage. You can only protect
+branches on a **public** repository, or on a private one with **GitHub Pro**
+or higher.
 
-# release to beta
-git switch beta
-git merge develop
-git push                      # deploys beta, then check it
+**Settings → Rules → Rulesets → New ruleset → New branch ruleset**:
 
-# release to production
-git switch main
-git merge beta
-git push                      # deploys production
-```
+1. Name: `release branches`. Enforcement status: **Active**.
+2. Target branches → **Add target → Include by pattern**: `beta`, then again
+   for `main`.
+3. Tick **Restrict deletions** and **Block force pushes**.
+4. Tick **Require a pull request before merging** (set required approvals to
+   **0**, since you work alone).
+5. Tick **Require status checks to pass**, then **Add checks**:
+   `Branch flow`, `API (.NET) and migrations`, `UI (Next.js)`. They appear in
+   the list once CI has run at least once on a pull request.
+6. **Create**.
+
+Optionally make a second ruleset for `develop` with only steps 3 and 5 (minus
+`Branch flow`), so `develop` always builds.
+
+With these rules, releases go through pull requests: `develop` → `beta`, then
+`beta` → `main`. Merging the pull request is what deploys.
 
 ---
 
@@ -228,14 +381,15 @@ git push                      # deploys production
 These are rough estimates; check the [Azure pricing calculator](https://azure.microsoft.com/pricing/calculator/)
 for South Africa North.
 
-**Saving money between demos**
+**Saving money**
 
-- Stop the database while nobody is demoing:
+- Stop the database while nobody is using it:
   `az postgres flexible-server stop -g rg-<prefix> -n <prefix>-db`.
   Storage is still billed. It restarts by itself after 7 days, and you start it
-  again with `... start` before a demo.
+  again with `... start`. A deployment fails at the migration step while the
+  database is stopped.
 - Stopping the web apps does **not** save money; the plan is billed regardless.
-- When the demo period is over, delete everything in one go:
+- When you no longer need it, delete everything in one go:
   `az group delete -n rg-<prefix>`. This cannot be undone and removes the data.
   Also delete the app registration `<prefix>-github-deploy` under
   *Microsoft Entra ID → App registrations*.
@@ -244,6 +398,17 @@ for South Africa North.
 
 - **A deployment failed**: open the failed run under *Actions*. The step name
   tells you which part.
+- **Failed at "Open database firewall"**: check `DB_SERVER_NAME` and
+  `AZURE_RESOURCE_GROUP` in that environment, and that the database server is
+  running (not stopped).
+- **Failed at "Run database migrations"**: the log names the script that
+  failed and PostgreSQL's error. Nothing was deployed, and the failed script
+  was rolled back. Fix it with a new commit through the normal flow. A
+  *timeout* here usually means a wrong host in `DB_CONNECTION_STRING`; a
+  *password authentication failed* means a wrong password.
+- **A firewall rule called `github-run-…` is left behind**: delete it under the
+  database server → *Networking*. It only lets in one GitHub runner's IP
+  address, so it is low-risk, but don't leave it there.
 - **The smoke test says the API did not come up**: stream its logs with
   `az webapp log tail -g rg-<prefix> -n <prefix>-api-beta`. A wrong
   `DB_CONNECTION_STRING` or invalid `DEMO_USERS` JSON both stop the API at
@@ -254,3 +419,117 @@ for South Africa North.
 - **The browser says it can't reach the API**: `API_URL` in that environment
   must be the API's `https://…` address with no trailing slash, and `UI_URL`
   must match the website's address exactly (it is used for CORS).
+
+---
+
+## Appendix A: Creating the resources by hand in the Azure portal
+
+This does exactly what `deploy/azure-setup.ps1` does, by clicking. Use the
+script if you can: it is faster and harder to get wrong. Replace `<prefix>`
+with your prefix throughout (step 3).
+
+### A1. Resource group
+
+1. Portal search bar → **Resource groups** → **Create**.
+2. Subscription: yours. Name: `rg-<prefix>`. Region: **South Africa North**.
+3. **Review + create** → **Create**.
+
+### A2. App Service plan
+
+1. Search **App Service plans** → **Create**.
+2. Resource group `rg-<prefix>`, Name `plan-<prefix>`, Operating System
+   **Linux**, Region **South Africa North**.
+3. Pricing plan: **Basic B1**. (Free F1 has no *Always On* and too little
+   memory; Premium is more than you need.)
+4. **Review + create** → **Create**.
+
+### A3. The four web apps
+
+Repeat four times:
+
+| Name | Runtime stack |
+|---|---|
+| `<prefix>-api-beta` | .NET 10 (LTS) |
+| `<prefix>-ui-beta` | Node 22 LTS |
+| `<prefix>-api` | .NET 10 (LTS) |
+| `<prefix>-ui` | Node 22 LTS |
+
+1. Search **App Services** → **Create** → **Web App**.
+2. **Basics**: resource group `rg-<prefix>`, the name from the table, Publish
+   **Code**, the runtime stack from the table, Operating System **Linux**,
+   Region **South Africa North**, plan `plan-<prefix>` (pick the existing one).
+3. **Deployment** tab: leave *Continuous deployment* **disabled**, because
+   GitHub Actions deploys.
+4. **Monitoring** tab: Application Insights **No** (optional, adds cost).
+5. **Review + create** → **Create**.
+6. When it's created, open the app:
+   - **Settings → Configuration → General settings**: *Always on* **On**,
+     *HTTPS Only* **On**, *FTP state* **Disabled**, *Minimum inbound TLS
+     version* **1.2** → **Save**.
+   - Note the **Default domain** on *Overview*; with `https://` in front,
+     that's the `API_URL` or `UI_URL` for GitHub.
+
+You do not need to enter app settings: the pipeline writes them on every
+deployment.
+
+### A4. PostgreSQL Flexible Server
+
+1. Search **Azure Database for PostgreSQL flexible servers** → **Create**.
+2. **Basics**:
+   - Resource group `rg-<prefix>`, Server name `<prefix>-db`, Region
+     **South Africa North**, PostgreSQL version **17**.
+   - Workload type **Development**. Then **Configure server**: Compute tier
+     **Burstable**, size **Standard_B1ms**, Storage **32 GiB**, storage
+     autogrow off, **High availability** disabled → **Save**.
+   - Authentication: **PostgreSQL authentication only**. Admin username
+     `boeritadmin`, and a strong password with letters and digits only, so it
+     needs no escaping in the connection string. Save it in your password
+     manager.
+3. **Networking**:
+   - Connectivity method: **Public access (allowed IP addresses)**.
+   - Tick **Allow public access from any Azure service within Azure to this
+     server**. This is how the web apps reach it.
+   - Add **no** other firewall rules. (To connect from your own PC with pgAdmin,
+     add your IP temporarily with *+ Add current client IP address*, and
+     remove it afterwards.)
+4. **Review + create** → **Create**. This takes 5–10 minutes.
+5. Do **not** create the `boerit_beta` / `boerit_prod` databases. The first
+   deployment creates them.
+
+The connection string for GitHub is
+`Host=<prefix>-db.postgres.database.azure.com;Port=5432;Database=boerit_beta;Username=boeritadmin;Password=<password>;SSL Mode=Require`
+(with `boerit_prod` for production).
+
+### A5. Deployment identity (lets GitHub deploy without a password)
+
+1. Search **Microsoft Entra ID** → **App registrations** → **New
+   registration**. Name `<prefix>-github-deploy`, *Accounts in this
+   organizational directory only*, no redirect URI → **Register**.
+2. On its **Overview**, copy the *Application (client) ID* (`AZURE_CLIENT_ID`)
+   and the *Directory (tenant) ID* (`AZURE_TENANT_ID`).
+3. **Certificates & secrets → Federated credentials → Add credential**:
+   - Scenario: **GitHub Actions deploying Azure resources**.
+   - Organization `DaanLikkewaan`, Repository `BoerIT`, Entity type
+     **Environment**, GitHub environment name **`beta`**.
+   - Name `github-beta` → **Add**.
+   - Repeat with environment **`production`**, name `github-production`.
+4. Open the resource group `rg-<prefix>` → **Access control (IAM)** → **Add →
+   Add role assignment**:
+   - Role: **Privileged administrator roles → Contributor** → Next.
+   - Members: **User, group, or service principal** → **Select members** →
+     search `<prefix>-github-deploy` → Select.
+   - **Review + assign**.
+
+   Contributor on this resource group lets the pipeline deploy the apps, write
+   their settings, and add and remove its temporary database firewall rule. It
+   cannot touch anything outside `rg-<prefix>`.
+5. Your subscription ID (`AZURE_SUBSCRIPTION_ID`) is under **Subscriptions** in
+   the portal.
+
+### A6. Secrets you create yourself
+
+- `JWT_SECRET`: one per environment. In PowerShell:
+  `[Convert]::ToBase64String((1..48 | % { Get-Random -Max 256 }))`
+- `DEMO_USERS`: see step 6.
+
+Then continue with [step 5](#step-5-configure-github).

@@ -4,13 +4,14 @@ using System.Security.Cryptography;
 using System.Text;
 using BoerIT.Core.Interfaces;
 using BoerIT.Core.Models;
+using BoerIT.Service.Email;
 using BoerIT.Service.Interfaces;
 using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.Tokens;
 
 namespace BoerIT.Service.Services;
 
-public class AuthService(IUserRepository userRepository, IConfiguration configuration) : IAuthService
+public class AuthService(IUserRepository userRepository, IConfiguration configuration, IEmailSender emailSender) : IAuthService
 {
     private readonly string _jwtSecret = configuration["Jwt:Secret"]
         ?? throw new InvalidOperationException("JWT secret is not configured.");
@@ -65,6 +66,84 @@ public class AuthService(IUserRepository userRepository, IConfiguration configur
         await userRepository.UpdatePasswordHashAsync(existing.Id, HashPassword(password));
         return true;
     }
+
+    // ── Forgot password ──────────────────────────────────────────────────────
+
+    private static readonly TimeSpan ResetTokenLifetime = TimeSpan.FromHours(1);
+    public const int MinimumPasswordLength = 8;
+
+    public async Task RequestPasswordResetAsync(string email, string language)
+    {
+        var user = await userRepository.GetByEmailAsync(email.ToLower().Trim());
+        if (user is null) return; // Same outcome as success: never reveal which emails have accounts
+
+        // A new request replaces any earlier link
+        await userRepository.InvalidatePasswordResetTokensAsync(user.Id);
+
+        var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        await userRepository.CreatePasswordResetTokenAsync(user.Id, HashToken(token), DateTime.UtcNow.Add(ResetTokenLifetime));
+
+        var link = $"{PublicUrl()}/reset-password?token={token}";
+        var afrikaans = language.StartsWith("af", StringComparison.OrdinalIgnoreCase);
+
+        var subject = afrikaans ? "Stel jou BoerIT-wagwoord terug" : "Reset your BoerIT password";
+        var body = afrikaans
+            ? $"""
+              Hallo {user.FirstName},
+
+              Iemand het gevra om jou BoerIT-wagwoord terug te stel. Klik op die skakel hieronder om 'n nuwe wagwoord te kies:
+
+              {link}
+
+              Die skakel werk vir 1 uur en kan net een keer gebruik word.
+              As jy dit nie gevra het nie, ignoreer gerus hierdie e-pos. Jou wagwoord bly dieselfde.
+
+              BoerIT
+              """
+            : $"""
+              Hello {user.FirstName},
+
+              Someone asked to reset your BoerIT password. Click the link below to choose a new password:
+
+              {link}
+
+              The link works for 1 hour and can only be used once.
+              If you did not ask for this, you can ignore this email. Your password stays the same.
+
+              BoerIT
+              """;
+
+        await emailSender.SendAsync(user.Email, subject, body);
+    }
+
+    public async Task<AuthResult> ResetPasswordAsync(string token, string newPassword)
+    {
+        if (string.IsNullOrWhiteSpace(newPassword) || newPassword.Length < MinimumPasswordLength)
+            return AuthResult.Fail("weak_password");
+
+        var userId = await userRepository.GetUserIdForValidResetTokenAsync(HashToken(token ?? ""));
+        if (userId is null)
+            return AuthResult.Fail("invalid_token");
+
+        var user = await userRepository.GetByIdAsync(userId.Value);
+        if (user is null)
+            return AuthResult.Fail("invalid_token");
+
+        await userRepository.UpdatePasswordHashAsync(user.Id, HashPassword(newPassword));
+        await userRepository.InvalidatePasswordResetTokensAsync(user.Id);
+
+        // Sign the user straight in with their new password
+        return BuildAuthResult(user);
+    }
+
+    private string PublicUrl() =>
+        (configuration["App:PublicUrl"]
+         ?? configuration["Cors:AllowedOrigins"]?.Split(',').LastOrDefault()
+         ?? "http://localhost:3001").Trim().TrimEnd('/');
+
+    private static string HashToken(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 
     public Task<AuthResult> RefreshTokenAsync(string refreshToken)
     {

@@ -28,8 +28,8 @@ public class FarmRepository(string connectionString) : IFarmRepository
     {
         using var conn = CreateConnection();
         const string sql = """
-            INSERT INTO farms (id, user_id, name, description, location, land_hectares, created_at)
-            VALUES (@Id, @UserId, @Name, @Description, @Location, @LandHectares, @CreatedAt)
+            INSERT INTO farms (id, user_id, name, description, location, land_hectares, currency, created_at)
+            VALUES (@Id, @UserId, @Name, @Description, @Location, @LandHectares, @Currency, @CreatedAt)
             RETURNING *;
             """;
         return await conn.QuerySingleAsync<Farm>(sql, farm);
@@ -44,6 +44,7 @@ public class FarmRepository(string connectionString) : IFarmRepository
                 description    = @Description,
                 location       = @Location,
                 land_hectares  = @LandHectares,
+                currency       = @Currency,
                 updated_at     = @UpdatedAt
             WHERE id = @Id
             RETURNING *;

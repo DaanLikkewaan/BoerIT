@@ -18,7 +18,7 @@ public class FarmService(IFarmRepository farmRepository) : IFarmService
     }
 
     public async Task<Farm> CreateFarmAsync(
-        Guid userId, string name, string? description, string? location, decimal landHectares)
+        Guid userId, string name, string? description, string? location, decimal landHectares, string? currency)
     {
         var farm = new Farm
         {
@@ -28,6 +28,7 @@ public class FarmService(IFarmRepository farmRepository) : IFarmService
             Description = description?.Trim(),
             Location = location?.Trim(),
             LandHectares = landHectares,
+            Currency = NormaliseCurrency(currency),
             CreatedAt = DateTime.UtcNow
         };
 
@@ -35,7 +36,7 @@ public class FarmService(IFarmRepository farmRepository) : IFarmService
     }
 
     public async Task<Farm> UpdateFarmAsync(
-        Guid farmId, Guid userId, string name, string? description, string? location, decimal landHectares)
+        Guid farmId, Guid userId, string name, string? description, string? location, decimal landHectares, string? currency)
     {
         if (!await farmRepository.BelongsToUserAsync(farmId, userId))
             throw new UnauthorizedAccessException("Farm does not belong to the current user.");
@@ -47,6 +48,7 @@ public class FarmService(IFarmRepository farmRepository) : IFarmService
         farm.Description = description?.Trim();
         farm.Location = location?.Trim();
         farm.LandHectares = landHectares;
+        if (currency is not null) farm.Currency = NormaliseCurrency(currency);
 
         return await farmRepository.UpdateAsync(farm);
     }
@@ -57,5 +59,19 @@ public class FarmService(IFarmRepository farmRepository) : IFarmService
             throw new UnauthorizedAccessException("Farm does not belong to the current user.");
 
         return await farmRepository.DeleteAsync(farmId);
+    }
+
+    /// <summary>Supported reporting currencies. NAD is pegged 1:1 to ZAR, so no conversion is applied.</summary>
+    public static readonly string[] SupportedCurrencies = ["ZAR", "NAD"];
+
+    private static string NormaliseCurrency(string? currency)
+    {
+        if (string.IsNullOrWhiteSpace(currency)) return "ZAR";
+
+        var code = currency.Trim().ToUpperInvariant();
+        if (!SupportedCurrencies.Contains(code))
+            throw new ArgumentException($"Unsupported currency '{currency}'. Use ZAR or NAD.");
+
+        return code;
     }
 }
