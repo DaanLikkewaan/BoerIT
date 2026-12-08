@@ -197,6 +197,14 @@ jobs:
             --settings "@$settings" \
             --output none
           rm -f "$settings"
+          # Name the program to start. The API's publish output also holds the
+          # BoerIT.DbUp migrator (the API references it), and with two programs
+          # to choose from App Service starts its placeholder site instead.
+          az webapp config set \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --name "${{ vars.API_APP_NAME }}" \
+            --startup-file "dotnet BoerIT.Server.dll" \
+            --output none
 
       - name: Configure UI settings
         run: |

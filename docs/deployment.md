@@ -141,6 +141,12 @@ that rule straight after, even when the migration fails.
    ```powershell
    dotnet run --project BoerIT.Server/BoerIT.DbUp -- "Host=localhost;Port=5432;Database=boerit;Username=postgres;Password=..."
    ```
+5. **New PostgreSQL extension?** Azure only lets a database create extensions
+   that are switched on in the server's `azure.extensions` setting. CI's
+   plain PostgreSQL does not have that rule, so it won't catch a missing one.
+   Add the extension to `$requiredExtensions` in `deploy/azure-setup.ps1` and
+   re-run the script *before* the migration reaches beta. Currently that list
+   is `pgcrypto`.
 
 ---
 
@@ -416,6 +422,14 @@ for South Africa North.
 
 - **A deployment failed**: open the failed run under *Actions*. The step name
   tells you which part.
+- **Azure login fails with AADSTS700213 "No matching federated identity
+  record"**: Azure doesn't trust the subject GitHub presented. The log shows
+  it as `subject claim - repo:…:environment:beta`. Re-run
+  `./deploy/azure-setup.ps1 -Prefix <prefix>`: it adds both subject forms
+  GitHub uses and leaves everything else alone. Or add the exact subject by
+  hand, as in [Appendix A5](#a5-deployment-identity-lets-github-deploy-without-a-password),
+  step 3. Also check that the environment is named exactly `beta` or
+  `production`.
 - **Failed at "Open database firewall"**: check `DB_SERVER_NAME` and
   `AZURE_RESOURCE_GROUP` in that environment, and that the database server is
   running (not stopped).
@@ -424,6 +438,11 @@ for South Africa North.
   was rolled back. Fix it with a new commit through the normal flow. A
   *timeout* here usually means a wrong host in `DB_CONNECTION_STRING`; a
   *password authentication failed* means a wrong password.
+- **Migration says extension "…" is not allow-listed**: the server hasn't
+  switched that extension on. Re-run `./deploy/azure-setup.ps1 -Prefix <prefix>`,
+  which switches on the ones the migrations need, or tick it under the
+  database server → *Settings → Server parameters → azure.extensions* →
+  **Save**. No restart is needed. Then re-run the deployment.
 - **A firewall rule called `github-run-…` is left behind**: delete it under the
   database server → *Networking*. It only lets in one GitHub runner's IP
   address, so it is low-risk, but don't leave it there.
@@ -511,7 +530,10 @@ deployment.
      add your IP temporarily with *+ Add current client IP address*, and
      remove it afterwards.)
 4. **Review + create** → **Create**. This takes 5–10 minutes.
-5. Do **not** create the `boerit_beta` / `boerit_prod` databases. The first
+5. Open the server → **Settings → Server parameters**, search for
+   `azure.extensions`, tick **PGCRYPTO** → **Save**. The migrations need it,
+   and Azure refuses any extension that isn't ticked here.
+6. Do **not** create the `boerit_beta` / `boerit_prod` databases. The first
    deployment creates them.
 
 The connection string for GitHub is
@@ -531,6 +553,14 @@ The connection string for GitHub is
      **Environment**, GitHub environment name **`beta`**.
    - Name `github-beta` → **Add**.
    - Repeat with environment **`production`**, name `github-production`.
+   - GitHub may instead send the repository with its numeric ids, such as
+     `repo:DaanLikkewaan@145390365/BoerIT@1333508523:environment:beta`. Add
+     that form too: **Add credential**, Scenario **Other issuer**, Issuer
+     `https://token.actions.githubusercontent.com`, Type **Explicit subject
+     identifier**, Value the subject above, Name `github-beta-ids`. Repeat
+     with `:environment:production` and the name `github-production-ids`. The
+     ids are on `https://api.github.com/repos/DaanLikkewaan/BoerIT` (`owner.id`
+     and `id`).
 4. Open the resource group `rg-<prefix>` → **Access control (IAM)** → **Add →
    Add role assignment**:
    - Role: **Privileged administrator roles → Contributor** → Next.
