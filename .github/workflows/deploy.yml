@@ -120,8 +120,8 @@ jobs:
           echo "Runner address: $ip"
           az postgres flexible-server firewall-rule create \
             --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
-            --name "${{ vars.DB_SERVER_NAME }}" \
-            --rule-name "github-run-${{ github.run_id }}-${{ github.run_attempt }}" \
+            --server-name "${{ vars.DB_SERVER_NAME }}" \
+            --name "github-run-${{ github.run_id }}-${{ github.run_attempt }}" \
             --start-ip-address "$ip" --end-ip-address "$ip" \
             --output none
 
@@ -135,8 +135,8 @@ jobs:
         run: |
           az postgres flexible-server firewall-rule delete \
             --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
-            --name "${{ vars.DB_SERVER_NAME }}" \
-            --rule-name "github-run-${{ github.run_id }}-${{ github.run_attempt }}" \
+            --server-name "${{ vars.DB_SERVER_NAME }}" \
+            --name "github-run-${{ github.run_id }}-${{ github.run_attempt }}" \
             --yes --output none || echo "::warning::Firewall rule was not removed; delete it in the portal."
 
       # ── Configure ──────────────────────────────────────────────────────────

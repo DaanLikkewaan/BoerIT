@@ -58,9 +58,16 @@ $ErrorActionPreference = 'Stop'
 # -- Helpers -------------------------------------------------------------------
 
 # az is a native command: a failure sets $LASTEXITCODE but does not throw.
+# The error message repeats the command, so the value after any *password*
+# option is masked: a failed run must never print a secret to the screen.
 function Invoke-Az {
     $output = & az @args
-    if ($LASTEXITCODE -ne 0) { throw "az $($args -join ' ') failed (exit code $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) {
+        $shown = for ($i = 0; $i -lt $args.Count; $i++) {
+            if ($i -gt 0 -and "$($args[$i - 1])" -like '--*password*') { '***' } else { $args[$i] }
+        }
+        throw "az $($shown -join ' ') failed (exit code $LASTEXITCODE)."
+    }
     return $output
 }
 
@@ -152,10 +159,11 @@ $dbPassword = $null
 if (-not (Test-AzResource postgres flexible-server show --name $dbServer --resource-group $resourceGroup)) {
     $dbPassword = New-Secret 28
     # --public-access 0.0.0.0 admits Azure services only (the web apps), not the internet.
+    # High availability (--zonal-resiliency) is off by default, which is what we want.
     Invoke-Az postgres flexible-server create --name $dbServer --resource-group $resourceGroup `
         --location $Location --tier Burstable --sku-name Standard_B1ms --storage-size 32 `
         --version 17 --admin-user $dbAdmin --admin-password $dbPassword `
-        --public-access 0.0.0.0 --high-availability Disabled --yes --output none
+        --public-access 0.0.0.0 --yes --output none
 } else {
     Write-Host '  Already exists - keeping its current admin password (not shown).' -ForegroundColor Yellow
 }
