@@ -89,7 +89,10 @@ Test login: **`test@boerit.local` / `Test1234!`** (or register a new account).
 ## Hosting (beta and production)
 
 The app is hosted on Azure, with GitHub Actions deploying the `beta` branch to
-the beta environment and `main` to production. Feature branches and `develop`
-are only built and checked. See **[docs/deployment.md](docs/deployment.md)**
-for creating the Azure account, the one-off setup script, the GitHub
-configuration and the demo users.
+the beta environment and `main` to production. Feature and bugfix branches and
+`develop` are only built and checked. Work flows
+`feature/…` → `develop` → `beta` → `main`. Database migrations (DbUp) run as
+their own pipeline step before each deployment. See
+**[docs/deployment.md](docs/deployment.md)** for the branch flow, how to add a
+migration, creating the Azure resources (script or portal), the GitHub
+configuration and the user accounts.

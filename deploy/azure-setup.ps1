@@ -11,9 +11,10 @@
                             <Prefix>-ui-beta         Node 22   (beta website)
                             <Prefix>-api             .NET 10   (production API)
                             <Prefix>-ui              Node 22   (production website)
-      PostgreSQL server     <Prefix>-db              Flexible Server, Burstable B1ms, 32 GB
+      PostgreSQL server     <Prefix>-db              Flexible Server, Burstable B1ms (see
+                                                     -DatabaseSku), 32 GB
                             databases boerit_beta and boerit_prod are created by the
-                            API itself on first start (DbUp)
+                            deployment pipeline's DbUp migration step on first deploy
       Deployment identity   <Prefix>-github-deploy   lets GitHub Actions deploy, with no
                             stored password, only from the `beta` and `production`
                             GitHub environments, and only into this resource group
@@ -35,12 +36,27 @@
 .PARAMETER Location
     Azure region. Defaults to South Africa North (Johannesburg).
 
+.PARAMETER DatabaseSku
+    Compute size of the PostgreSQL server (Burstable tier). Defaults to
+    Standard_B1ms, the size Azure's free account covers for 12 months. If Azure
+    reports RegionalAllocationFailed, it has no spare capacity for that size in
+    the region: try Standard_B2s (about twice the price) or another region.
+
+.PARAMETER DatabaseLocation
+    Azure region for the PostgreSQL server only. Defaults to -Location. Keep it
+    the same as the web apps if you can: every database query crosses the
+    distance between the two regions.
+
 .PARAMETER GitHubRepo
     owner/name of the GitHub repository allowed to deploy.
 
 .EXAMPLE
     az login
     ./deploy/azure-setup.ps1 -Prefix boerit-daan
+
+.EXAMPLE
+    # South Africa North has no capacity for the smallest database size:
+    ./deploy/azure-setup.ps1 -Prefix boerit-daan -DatabaseSku Standard_B2s
 #>
 [CmdletBinding()]
 param(
@@ -50,17 +66,30 @@ param(
 
     [string]$Location = 'southafricanorth',
 
+    [ValidatePattern('^Standard_B\w+$')]
+    [string]$DatabaseSku = 'Standard_B1ms',
+
+    [string]$DatabaseLocation,
+
     [string]$GitHubRepo = 'DaanLikkewaan/BoerIT'
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $DatabaseLocation) { $DatabaseLocation = $Location }
 
 # -- Helpers -------------------------------------------------------------------
 
 # az is a native command: a failure sets $LASTEXITCODE but does not throw.
+# The error message repeats the command, so the value after any *password*
+# option is masked: a failed run must never print a secret to the screen.
 function Invoke-Az {
     $output = & az @args
-    if ($LASTEXITCODE -ne 0) { throw "az $($args -join ' ') failed (exit code $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) {
+        $shown = for ($i = 0; $i -lt $args.Count; $i++) {
+            if ($i -gt 0 -and "$($args[$i - 1])" -like '--*password*') { '***' } else { $args[$i] }
+        }
+        throw "az $($shown -join ' ') failed (exit code $LASTEXITCODE)."
+    }
     return $output
 }
 
@@ -93,6 +122,7 @@ if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
 $account = Invoke-Az account show --output json | ConvertFrom-Json
 Write-Host "Subscription: $($account.name) ($($account.id))" -ForegroundColor Yellow
 Write-Host "Region:       $Location"
+Write-Host "Database:     $DatabaseSku in $DatabaseLocation"
 Write-Host "Prefix:       $Prefix"
 $answer = Read-Host 'Create the BoerIT resources in this subscription? (y/n)'
 if ($answer -ne 'y') { Write-Host 'Stopped - nothing was created.'; return }
@@ -147,15 +177,16 @@ foreach ($stage in $apps.Keys) {
 
 # -- PostgreSQL ----------------------------------------------------------------
 
-Write-Step "PostgreSQL Flexible Server $dbServer (Burstable B1ms, 32 GB) - takes a few minutes"
+Write-Step "PostgreSQL Flexible Server $dbServer ($DatabaseSku in $DatabaseLocation, 32 GB) - takes a few minutes"
 $dbPassword = $null
 if (-not (Test-AzResource postgres flexible-server show --name $dbServer --resource-group $resourceGroup)) {
     $dbPassword = New-Secret 28
     # --public-access 0.0.0.0 admits Azure services only (the web apps), not the internet.
+    # High availability (--zonal-resiliency) is off by default, which is what we want.
     Invoke-Az postgres flexible-server create --name $dbServer --resource-group $resourceGroup `
-        --location $Location --tier Burstable --sku-name Standard_B1ms --storage-size 32 `
+        --location $DatabaseLocation --tier Burstable --sku-name $DatabaseSku --storage-size 32 `
         --version 17 --admin-user $dbAdmin --admin-password $dbPassword `
-        --public-access 0.0.0.0 --high-availability Disabled --yes --output none
+        --public-access 0.0.0.0 --yes --output none
 } else {
     Write-Host '  Already exists - keeping its current admin password (not shown).' -ForegroundColor Yellow
 }
@@ -219,6 +250,7 @@ foreach ($stage in $apps.Keys) {
     $lines.Add("== GitHub: Settings > Environments > $stage ==")
     $lines.Add('-- Environment variables --')
     $lines.Add("AZURE_RESOURCE_GROUP   = $resourceGroup")
+    $lines.Add("DB_SERVER_NAME         = $dbServer")
     $lines.Add("API_APP_NAME           = $($a.Api)")
     $lines.Add("UI_APP_NAME            = $($a.Ui)")
     $lines.Add("API_URL                = $($a.ApiUrl)")
