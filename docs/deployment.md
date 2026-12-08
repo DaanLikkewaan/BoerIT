@@ -230,9 +230,24 @@ delete the file once step 5 is done.
 
 > If it fails with *runtime not supported*, run `az webapp list-runtimes --os linux`
 > and adjust `DOTNETCORE:10.0` or `NODE:22-lts` near the middle of the script.
-> If it fails with a *quota* error, see step 1, or re-run with
-> `-Location westeurope`. The site will be a little slower from South Africa,
-> but it will work.
+> If it fails with a *quota* error, see step 1.
+>
+> If the database fails with **RegionalAllocationFailed**, Azure has no spare
+> capacity for that database size in the region right now. Free Trial
+> subscriptions are turned away first. In order of preference:
+>
+> 1. **Upgrade to pay-as-you-go** (step 1), then re-run the script. Your
+>    remaining credit and the 12 months of free services carry over.
+> 2. Re-run with a bigger size: `-DatabaseSku Standard_B2s`. That costs about
+>    twice as much, and the free account does not cover it.
+> 3. Try again later. Capacity comes and goes.
+>
+> Re-running is safe: whatever was already created is left alone. To see
+> which regions offer which sizes to your subscription:
+> `az postgres flexible-server list-skus --location <region>`. A size on that
+> list can still fail with this error; the list says what is allowed, not what
+> is free right now. Avoid putting the database in a different region from the
+> web apps (`-DatabaseLocation`): every query would then travel between the two.
 >
 > **Already ran an older version of this script?** Re-run it. It leaves existing
 > resources alone and prints the new `DB_SERVER_NAME` value (`<prefix>-db`). It
@@ -284,7 +299,7 @@ For each environment:
    | Secret | Value |
    |---|---|
    | `DB_CONNECTION_STRING` | `Host=<prefix>-db.postgres.database.azure.com;Port=5432;Database=boerit_beta;Username=boeritadmin;Password=…;SSL Mode=Require` (`boerit_prod` for production) |
-   | `JWT_SECRET` | a long random string, **different per environment** |
+   | `JWT_SECRET` | a long random string, **different per environment**: from the setup output, or see [A6](#a6-secrets-you-create-yourself) |
    | `DEMO_USERS` | the account list from step 6 |
 
 4. *Optional: password-reset emails.* Without these, a reset email is only
@@ -311,8 +326,11 @@ environment:
 ```
 
 - Give every person their own account, and a strong password of at least 12
-  characters. To generate one in PowerShell:
-  `-join ((48..57)+(65..90)+(97..122) | Get-Random -Count 16 | % {[char]$_})`
+  characters. To generate a 16-character one in PowerShell:
+
+  ```powershell
+  $c = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'; $b = New-Object byte[] 16; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | % { $c[$_ % $c.Length] })
+  ```
 - **beta** usually only needs you. **production** holds you plus your users.
 - On every deploy the API creates any missing accounts. It also **resets the
   password** of any account whose password no longer matches the list. To change
@@ -528,8 +546,14 @@ The connection string for GitHub is
 
 ### A6. Secrets you create yourself
 
-- `JWT_SECRET`: one per environment. In PowerShell:
-  `[Convert]::ToBase64String((1..48 | % { Get-Random -Max 256 }))`
+- `JWT_SECRET`: one per environment, never the same for both. In PowerShell:
+
+  ```powershell
+  $b = New-Object byte[] 48; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b)
+  ```
+
+  Run it twice and use one result for each environment. Don't use `Get-Random`
+  for secrets: in Windows PowerShell it is not cryptographically secure.
 - `DEMO_USERS`: see step 6.
 
 Then continue with [step 5](#step-5-configure-github).

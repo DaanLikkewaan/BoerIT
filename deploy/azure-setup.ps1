@@ -11,7 +11,8 @@
                             <Prefix>-ui-beta         Node 22   (beta website)
                             <Prefix>-api             .NET 10   (production API)
                             <Prefix>-ui              Node 22   (production website)
-      PostgreSQL server     <Prefix>-db              Flexible Server, Burstable B1ms, 32 GB
+      PostgreSQL server     <Prefix>-db              Flexible Server, Burstable B1ms (see
+                                                     -DatabaseSku), 32 GB
                             databases boerit_beta and boerit_prod are created by the
                             deployment pipeline's DbUp migration step on first deploy
       Deployment identity   <Prefix>-github-deploy   lets GitHub Actions deploy, with no
@@ -35,12 +36,27 @@
 .PARAMETER Location
     Azure region. Defaults to South Africa North (Johannesburg).
 
+.PARAMETER DatabaseSku
+    Compute size of the PostgreSQL server (Burstable tier). Defaults to
+    Standard_B1ms, the size Azure's free account covers for 12 months. If Azure
+    reports RegionalAllocationFailed, it has no spare capacity for that size in
+    the region: try Standard_B2s (about twice the price) or another region.
+
+.PARAMETER DatabaseLocation
+    Azure region for the PostgreSQL server only. Defaults to -Location. Keep it
+    the same as the web apps if you can: every database query crosses the
+    distance between the two regions.
+
 .PARAMETER GitHubRepo
     owner/name of the GitHub repository allowed to deploy.
 
 .EXAMPLE
     az login
     ./deploy/azure-setup.ps1 -Prefix boerit-daan
+
+.EXAMPLE
+    # South Africa North has no capacity for the smallest database size:
+    ./deploy/azure-setup.ps1 -Prefix boerit-daan -DatabaseSku Standard_B2s
 #>
 [CmdletBinding()]
 param(
@@ -50,10 +66,16 @@ param(
 
     [string]$Location = 'southafricanorth',
 
+    [ValidatePattern('^Standard_B\w+$')]
+    [string]$DatabaseSku = 'Standard_B1ms',
+
+    [string]$DatabaseLocation,
+
     [string]$GitHubRepo = 'DaanLikkewaan/BoerIT'
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $DatabaseLocation) { $DatabaseLocation = $Location }
 
 # -- Helpers -------------------------------------------------------------------
 
@@ -100,6 +122,7 @@ if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
 $account = Invoke-Az account show --output json | ConvertFrom-Json
 Write-Host "Subscription: $($account.name) ($($account.id))" -ForegroundColor Yellow
 Write-Host "Region:       $Location"
+Write-Host "Database:     $DatabaseSku in $DatabaseLocation"
 Write-Host "Prefix:       $Prefix"
 $answer = Read-Host 'Create the BoerIT resources in this subscription? (y/n)'
 if ($answer -ne 'y') { Write-Host 'Stopped - nothing was created.'; return }
@@ -154,14 +177,14 @@ foreach ($stage in $apps.Keys) {
 
 # -- PostgreSQL ----------------------------------------------------------------
 
-Write-Step "PostgreSQL Flexible Server $dbServer (Burstable B1ms, 32 GB) - takes a few minutes"
+Write-Step "PostgreSQL Flexible Server $dbServer ($DatabaseSku in $DatabaseLocation, 32 GB) - takes a few minutes"
 $dbPassword = $null
 if (-not (Test-AzResource postgres flexible-server show --name $dbServer --resource-group $resourceGroup)) {
     $dbPassword = New-Secret 28
     # --public-access 0.0.0.0 admits Azure services only (the web apps), not the internet.
     # High availability (--zonal-resiliency) is off by default, which is what we want.
     Invoke-Az postgres flexible-server create --name $dbServer --resource-group $resourceGroup `
-        --location $Location --tier Burstable --sku-name Standard_B1ms --storage-size 32 `
+        --location $DatabaseLocation --tier Burstable --sku-name $DatabaseSku --storage-size 32 `
         --version 17 --admin-user $dbAdmin --admin-password $dbPassword `
         --public-access 0.0.0.0 --yes --output none
 } else {
