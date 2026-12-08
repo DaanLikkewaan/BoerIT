@@ -50,6 +50,13 @@
 .PARAMETER GitHubRepo
     owner/name of the GitHub repository allowed to deploy.
 
+.PARAMETER GitHubOwnerId
+    Numeric id of the repository's owner on GitHub. Only needed for a private
+    repository; for a public one the script looks it up.
+
+.PARAMETER GitHubRepoId
+    Numeric id of the repository on GitHub. As -GitHubOwnerId.
+
 .EXAMPLE
     az login
     ./deploy/azure-setup.ps1 -Prefix boerit-daan
@@ -71,7 +78,11 @@ param(
 
     [string]$DatabaseLocation,
 
-    [string]$GitHubRepo = 'DaanLikkewaan/BoerIT'
+    [string]$GitHubRepo = 'DaanLikkewaan/BoerIT',
+
+    [long]$GitHubOwnerId,
+
+    [long]$GitHubRepoId
 )
 
 $ErrorActionPreference = 'Stop'
@@ -193,6 +204,21 @@ if (-not (Test-AzResource postgres flexible-server show --name $dbServer --resou
 $dbHost = Invoke-Az postgres flexible-server show --name $dbServer --resource-group $resourceGroup `
     --query fullyQualifiedDomainName --output tsv
 
+# Azure only lets a database create the extensions listed in azure.extensions.
+# The migrations need pgcrypto (for gen_random_uuid on PostgreSQL 12, which is
+# still used locally). Add it to whatever is already allowed; this setting
+# takes effect straight away, without a restart.
+$requiredExtensions = @('pgcrypto')
+$allowed = @((Invoke-Az postgres flexible-server parameter show --resource-group $resourceGroup `
+    --server-name $dbServer --name azure.extensions --query value --output tsv) -split ',' |
+    ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$missing = @($requiredExtensions | Where-Object { $allowed -notcontains $_ })
+if ($missing) {
+    Write-Step "Allowing PostgreSQL extensions: $($missing -join ', ')"
+    Invoke-Az postgres flexible-server parameter set --resource-group $resourceGroup `
+        --server-name $dbServer --name azure.extensions --value (($allowed + $missing) -join ',') --output none
+}
+
 # -- Deployment identity for GitHub Actions (OpenID Connect) -------------------
 
 $identityName = "$Prefix-github-deploy"
@@ -207,19 +233,44 @@ if (-not (Test-AzResource ad sp show --id $appId)) {
 }
 
 # Trust GitHub's tokens, but only for runs in the beta or production environment of this repo.
+#
+# GitHub names the repository in the token's subject in one of two ways:
+#   repo:Owner/Repo:environment:beta                       (the classic form)
+#   repo:Owner@<owner id>/Repo@<repo id>:environment:beta   (with the numeric ids,
+#                                                            which survive a rename)
+# and the subject must match exactly, so trust both. The ids come from GitHub's
+# public API; for a private repository pass -GitHubOwnerId and -GitHubRepoId
+# (the failed login in the Actions log shows them).
+if (-not $GitHubOwnerId -or -not $GitHubRepoId) {
+    try {
+        $repoInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$GitHubRepo" -Headers @{ 'User-Agent' = 'boerit-azure-setup' }
+        $GitHubOwnerId = $repoInfo.owner.id
+        $GitHubRepoId  = $repoInfo.id
+    } catch {
+        Write-Warning "Could not read $GitHubRepo from GitHub, so only the classic subject is trusted. If the deployment's Azure login fails with AADSTS700213, re-run with -GitHubOwnerId and -GitHubRepoId."
+    }
+}
+$owner, $repoName = $GitHubRepo -split '/', 2
+$subjects = [ordered]@{ '' = "repo:${GitHubRepo}" }
+if ($GitHubOwnerId -and $GitHubRepoId) {
+    $subjects['-ids'] = "repo:${owner}@${GitHubOwnerId}/${repoName}@${GitHubRepoId}"
+}
+
 $existingCredentials = Invoke-Az ad app federated-credential list --id $appId --query '[].name' --output tsv
 foreach ($stage in $apps.Keys) {
-    $credentialName = "github-$stage"
-    if ($existingCredentials -contains $credentialName) { continue }
-    $file = New-TemporaryFile
-    @{
-        name      = $credentialName
-        issuer    = 'https://token.actions.githubusercontent.com'
-        subject   = "repo:${GitHubRepo}:environment:$stage"
-        audiences = @('api://AzureADTokenExchange')
-    } | ConvertTo-Json | Set-Content -Path $file -Encoding ascii
-    Invoke-Az ad app federated-credential create --id $appId --parameters "@$file" --output none
-    Remove-Item $file
+    foreach ($suffix in $subjects.Keys) {
+        $credentialName = "github-$stage$suffix"
+        if ($existingCredentials -contains $credentialName) { continue }
+        $file = New-TemporaryFile
+        @{
+            name      = $credentialName
+            issuer    = 'https://token.actions.githubusercontent.com'
+            subject   = "$($subjects[$suffix]):environment:$stage"
+            audiences = @('api://AzureADTokenExchange')
+        } | ConvertTo-Json | Set-Content -Path $file -Encoding ascii
+        Invoke-Az ad app federated-credential create --id $appId --parameters "@$file" --output none
+        Remove-Item $file
+    }
 }
 
 # Contributor on this resource group only - it cannot touch anything else in the subscription.
