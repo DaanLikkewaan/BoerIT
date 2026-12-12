@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BoerIT.Core.Models;
 using BoerIT.Server.DTOs;
 using BoerIT.Service.Interfaces;
@@ -48,8 +49,10 @@ public class ForecastsController(IForecastService forecastService) : Authenticat
         new(f.Id, f.FarmId, f.GeneratedAt, f.BaseYear, f.ForecastYears, f.Status,
             f.Years.Select(y => new ForecastYearResponse(
                 y.Id, y.Year, y.TotalIncome, y.TotalExpenses, y.NetProfit,
+                y.Lsu, y.BreakEvenIncome, y.MarginOfSafetyPct, y.BreakEvenHead, y.ProfitPerHa,
+                y.Herd is null ? null : JsonSerializer.Deserialize<Dictionary<string, int>>(y.Herd),
                 y.LineItems.Select(l => new ForecastLineItemResponse(
-                    l.Id, l.Category, l.Description, l.Quantity, l.UnitPrice, l.Amount, l.Type
+                    l.Id, l.Category, l.Enterprise, l.Description, l.Quantity, l.UnitPrice, l.Amount, l.Type
                 )).ToList()
             )).ToList());
 }
