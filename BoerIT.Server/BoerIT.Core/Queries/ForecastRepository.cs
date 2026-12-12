@@ -37,8 +37,8 @@ public class ForecastRepository(string connectionString) : IForecastRepository
         using var tx = await conn.BeginTransactionAsync();
 
         const string forecastSql = """
-            INSERT INTO forecasts (id, farm_id, generated_at, base_year, forecast_years, status)
-            VALUES (@Id, @FarmId, @GeneratedAt, @BaseYear, @ForecastYears, @Status)
+            INSERT INTO forecasts (id, farm_id, generated_at, base_year, forecast_years, status, inputs)
+            VALUES (@Id, @FarmId, @GeneratedAt, @BaseYear, @ForecastYears, @Status, @Inputs)
             RETURNING *;
             """;
 
@@ -93,16 +93,20 @@ public class ForecastRepository(string connectionString) : IForecastRepository
         if (year.Id == Guid.Empty) year.Id = Guid.NewGuid();
 
         const string yearSql = """
-            INSERT INTO forecast_years (id, forecast_id, year, total_income, total_expenses, net_profit)
-            VALUES (@Id, @ForecastId, @Year, @TotalIncome, @TotalExpenses, @NetProfit);
+            INSERT INTO forecast_years
+                (id, forecast_id, year, total_income, total_expenses, net_profit,
+                 lsu, break_even_income, margin_of_safety_pct, break_even_head, profit_per_ha, herd)
+            VALUES
+                (@Id, @ForecastId, @Year, @TotalIncome, @TotalExpenses, @NetProfit,
+                 @Lsu, @BreakEvenIncome, @MarginOfSafetyPct, @BreakEvenHead, @ProfitPerHa, @Herd);
             """;
         await conn.ExecuteAsync(yearSql, year, tx);
 
         const string itemSql = """
             INSERT INTO forecast_line_items
-                (id, forecast_year_id, category, description, quantity, unit_price, amount, type)
+                (id, forecast_year_id, category, enterprise, description, quantity, unit_price, amount, type)
             VALUES
-                (@Id, @ForecastYearId, @Category, @Description, @Quantity, @UnitPrice, @Amount, @Type);
+                (@Id, @ForecastYearId, @Category, @Enterprise, @Description, @Quantity, @UnitPrice, @Amount, @Type);
             """;
 
         foreach (var item in year.LineItems)

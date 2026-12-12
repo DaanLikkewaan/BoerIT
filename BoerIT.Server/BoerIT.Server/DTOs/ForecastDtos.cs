@@ -25,11 +25,18 @@ public record ForecastYearResponse(
     decimal TotalIncome,
     decimal TotalExpenses,
     decimal NetProfit,
+    decimal? Lsu,
+    decimal? BreakEvenIncome,
+    decimal? MarginOfSafetyPct,
+    decimal? BreakEvenHead,
+    decimal? ProfitPerHa,
+    Dictionary<string, int>? Herd,
     List<ForecastLineItemResponse> LineItems);
 
 public record ForecastLineItemResponse(
     Guid Id,
     string Category,
+    string? Enterprise,
     string Description,
     decimal Quantity,
     decimal UnitPrice,
