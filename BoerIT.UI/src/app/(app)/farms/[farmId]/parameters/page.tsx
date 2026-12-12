@@ -9,8 +9,8 @@
  *  - The herd step lists every animal type with its own "How many?" box —
  *    no dropdowns or re-used forms.
  *  - The Cattle / Sheep steps only appear for the animals the farm keeps.
- *  - Calculated values (price per animal, yearly and per-animal costs) are
- *    shown live beside the inputs.
+ *  - Calculated values (price per animal, culls and replacements, yearly and
+ *    per-LSU costs) are shown live beside the inputs.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -20,20 +20,20 @@ import { toast } from 'sonner';
 import { Loader2, Check, ArrowLeft, ArrowRight, Calculator, CloudCheck, Info } from 'lucide-react';
 
 import { parametersApi } from '@/lib/api/parameters';
-import { DEFAULT_PARAMETERS, PARAMETER_DEFS, CATTLE_CATEGORIES, SHEEP_CATEGORIES } from '@/constants/livestock';
+import { DEFAULT_PARAMETERS, PARAMETER_DEFS, CATTLE_CATEGORIES, SHEEP_CATEGORIES, YEARLY_COST_KEYS, LABOUR_ON_COST_PCT } from '@/constants/livestock';
 import { useT, type TFunction } from '@/components/PreferencesProvider';
 import type { MessageKey } from '@/lib/i18n';
 import { ApiError } from '@/lib/api/client';
 import { PageLoader } from '@/components/ui/Feedback';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { useFarmCurrency } from '@/store/farmStore';
-import { deriveValues, youngStockSales, type DerivedValues, type PeriodCostResult } from '@/lib/calculations';
+import { deriveValues, herdFlow, herdLsu, type DerivedValues, type HerdFlowResult, type PeriodCostResult } from '@/lib/calculations';
 import { cn, currencySymbol, formatCurrency, formatNumber } from '@/lib/utils';
 import type { Currency } from '@/types/farm';
 import type { FarmParameter, LivestockCategory, LivestockGroup } from '@/types/parameters';
 
 type Species = 'cattle' | 'sheep';
-type StepId = 'herd' | 'cattle' | 'sheep' | 'costs' | 'review';
+type StepId = 'herd' | 'cattle' | 'sheep' | 'costs' | 'more' | 'review';
 
 const stepLabel = (t: TFunction, id: StepId) => t(`wizard.step.${id}` as MessageKey);
 const paramLabel = (t: TFunction, key: string) => t(`param.${key}.label` as MessageKey);
@@ -97,10 +97,13 @@ export default function FarmSetupPage() {
     .filter((s) => species[s])
     .flatMap((s) => SPECIES_CATEGORIES[s].map((c) => parseInt(herdCounts[herdKey(s, c.value)] || '0', 10)))
     .reduce((a, b) => a + b, 0);
-  const derived = deriveValues(values, headCount);
   const count = (s: Species, c: string) => (species[s] ? parseInt(herdCounts[herdKey(s, c)] || '0', 10) : 0);
-  const calves = youngStockSales(values, 'cattle', count('cattle', 'cow'), count('cattle', 'tolly'), derived.tollyPricePerHead);
-  const lambs = youngStockSales(values, 'sheep', count('sheep', 'ewe'), count('sheep', 'lamb'), derived.lambPricePerHead);
+  const lsu = herdLsu(Object.fromEntries(
+    (['cattle', 'sheep'] as Species[]).flatMap((s) => SPECIES_CATEGORIES[s].map((c) => [herdKey(s, c.value), count(s, c.value)])),
+  ));
+  const derived = deriveValues(values, lsu);
+  const calves = herdFlow(values, 'cattle', count('cattle', 'cow'), count('cattle', 'bull'), count('cattle', 'tolly'));
+  const lambs = herdFlow(values, 'sheep', count('sheep', 'ewe'), count('sheep', 'ram'), count('sheep', 'lamb'));
 
   // Only show the steps that apply to this farm
   const steps: StepId[] = [
@@ -108,6 +111,7 @@ export default function FarmSetupPage() {
     ...(species.cattle || !species.sheep ? (['cattle'] as const) : []),
     ...(species.sheep || !species.cattle ? (['sheep'] as const) : []),
     'costs',
+    'more',
     'review',
   ];
   const stepIndex = Math.max(0, steps.indexOf(stepId));
@@ -252,35 +256,22 @@ export default function FarmSetupPage() {
           <ProductionStep
             title={t('species.cattle')}
             description={t('cattle.description')}
-            fields={['cattle_calving_rate_pct', 'cattle_calf_mortality_pct', 'cattle_calves_sold_pct', 'cattle_tolly_sale_weight_kg', 'cattle_tolly_price_per_kg']}
+            sections={[
+              { title: t('cattle.sectionCalves'), fields: ['cattle_calving_rate_pct', 'cattle_calf_mortality_pct', 'cattle_calves_sold_pct', 'cattle_tolly_sale_weight_kg', 'cattle_tolly_price_per_kg'] },
+              { title: t('cattle.sectionCows'), fields: ['cattle_cow_mortality_pct', 'cattle_cow_cull_pct', 'cattle_cull_cow_weight_kg', 'cattle_cull_cow_price_per_kg', 'cattle_bull_price', 'cattle_bull_years'] },
+            ]}
             values={values}
             onChange={setValue}
             currency={currency}
-            calculated={[
-              {
-                label: t('cattle.perTolly'),
-                value: formatCurrency(derived.tollyPricePerHead, currency, 2),
-                detail: t('calc.weightTimesPrice', {
-                  kg: formatNumber(+values.cattle_tolly_sale_weight_kg || 0),
-                  price: formatCurrency(+values.cattle_tolly_price_per_kg || 0, currency, 2),
-                }),
-              },
-              count('cattle', 'cow') > 0 ? {
-                label: t('cattle.calvesPerYear'),
-                value: formatNumber(calves.sold),
-                detail: t('cattle.calvesDetail', {
-                  cows: formatNumber(count('cattle', 'cow')), alive: formatNumber(calves.alive),
-                  sold: formatNumber(calves.sold), kept: formatNumber(calves.kept),
-                }),
-              } : { label: t('cattle.calvesPerYear'), value: '—', detail: t('cattle.noCows') },
-              {
-                label: t('calc.firstYearIncome'),
-                value: formatCurrency(calves.firstYearIncome, currency),
-                detail: t('cattle.firstYearDetail', {
-                  tollies: formatNumber(count('cattle', 'tolly')), sold: formatNumber(calves.sold),
-                }),
-              },
-            ]}
+            calculated={productionPanel(t, currency, {
+              kind: 'cattle',
+              flow: calves,
+              breeders: count('cattle', 'cow'),
+              sires: count('cattle', 'bull'),
+              youngOnHand: count('cattle', 'tolly'),
+              weightKg: +values.cattle_tolly_sale_weight_kg || 0,
+              pricePerKg: +values.cattle_tolly_price_per_kg || 0,
+            })}
           />
         )}
 
@@ -288,46 +279,39 @@ export default function FarmSetupPage() {
           <ProductionStep
             title={t('species.sheep')}
             description={t('sheep.description')}
-            fields={['sheep_lambing_rate_pct', 'sheep_lamb_mortality_pct', 'sheep_lambs_sold_pct', 'sheep_lamb_sale_weight_kg', 'sheep_lamb_price_per_kg']}
+            sections={[
+              { title: t('sheep.sectionLambs'), fields: ['sheep_lambing_rate_pct', 'sheep_lamb_mortality_pct', 'sheep_lambs_sold_pct', 'sheep_lamb_sale_weight_kg', 'sheep_lamb_price_per_kg'] },
+              { title: t('sheep.sectionEwes'), fields: ['sheep_ewe_mortality_pct', 'sheep_ewe_cull_pct', 'sheep_cull_ewe_weight_kg', 'sheep_cull_ewe_price_per_kg', 'sheep_ram_price', 'sheep_ram_years'] },
+            ]}
             values={values}
             onChange={setValue}
             currency={currency}
-            calculated={[
-              {
-                label: t('sheep.perLamb'),
-                value: formatCurrency(derived.lambPricePerHead, currency, 2),
-                detail: t('calc.weightTimesPrice', {
-                  kg: formatNumber(+values.sheep_lamb_sale_weight_kg || 0),
-                  price: formatCurrency(+values.sheep_lamb_price_per_kg || 0, currency, 2),
-                }),
-              },
-              count('sheep', 'ewe') > 0 ? {
-                label: t('sheep.lambsPerYear'),
-                value: formatNumber(lambs.sold),
-                detail: t('sheep.lambsDetail', {
-                  ewes: formatNumber(count('sheep', 'ewe')), alive: formatNumber(lambs.alive),
-                  sold: formatNumber(lambs.sold), kept: formatNumber(lambs.kept),
-                }),
-              } : { label: t('sheep.lambsPerYear'), value: '—', detail: t('sheep.noEwes') },
-              {
-                label: t('calc.firstYearIncome'),
-                value: formatCurrency(lambs.firstYearIncome, currency),
-                detail: t('sheep.firstYearDetail', {
-                  lambs: formatNumber(count('sheep', 'lamb')), sold: formatNumber(lambs.sold),
-                }),
-              },
-            ]}
+            calculated={productionPanel(t, currency, {
+              kind: 'sheep',
+              flow: lambs,
+              breeders: count('sheep', 'ewe'),
+              sires: count('sheep', 'ram'),
+              youngOnHand: count('sheep', 'lamb'),
+              weightKg: +values.sheep_lamb_sale_weight_kg || 0,
+              pricePerKg: +values.sheep_lamb_price_per_kg || 0,
+            })}
           />
         )}
 
         {stepId === 'costs' && (
-          <CostsStep values={values} onChange={setValue} derived={derived} headCount={headCount} currency={currency} />
+          <CostsStep values={values} onChange={setValue} derived={derived} currency={currency} />
+        )}
+
+        {stepId === 'more' && (
+          <MoreCostsStep values={values} onChange={setValue} derived={derived} species={species} currency={currency} />
         )}
 
         {stepId === 'review' && (
           <ReviewStep
             values={values}
             derived={derived}
+            calves={calves}
+            lambs={lambs}
             headCount={headCount}
             herdCounts={herdCounts}
             species={species}
@@ -435,8 +419,12 @@ function unitLabel(t: TFunction, key: string, currency: Currency) {
   switch (unit) {
     case '{cur} per kg': return t('unit.perKg', { cur });
     case '{cur} per month': return t('unit.perMonth', { cur });
+    case '{cur} per year': return t('unit.perYear', { cur });
+    case '{cur} per head': return t('unit.perHead', { cur });
     case '{cur}': return cur;
     case 'workers': return t('unit.workers');
+    case 'years': return t('unit.years');
+    case '% a year': return t('unit.pctYear');
     default: return unit;
   }
 }
@@ -596,11 +584,11 @@ function HerdStep({
 // ── Steps: Cattle / Sheep ────────────────────────────────────────────────────
 
 function ProductionStep({
-  title, description, fields, values, onChange, currency, calculated,
+  title, description, sections, values, onChange, currency, calculated,
 }: {
   title: string;
   description: string;
-  fields: string[];
+  sections: { title: string; fields: string[] }[];
   values: Record<string, string>;
   onChange: (k: string, v: string) => void;
   currency: Currency;
@@ -609,16 +597,80 @@ function ProductionStep({
   return (
     <div>
       <StepHeader title={title} description={description} />
-      <div className="grid grid-cols-1 lg:grid-cols-[1fr_260px] gap-6">
-        <div>
-          {fields.map((key) => (
-            <Question key={key} paramKey={key} values={values} onChange={onChange} currency={currency} />
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_280px] gap-6">
+        <div className="space-y-6">
+          {sections.map((section) => (
+            <section key={section.title}>
+              <h3 className="text-lg text-amber-300 font-semibold mb-1">{section.title}</h3>
+              {section.fields.map((key) => (
+                <Question key={key} paramKey={key} values={values} onChange={onChange} currency={currency} />
+              ))}
+            </section>
           ))}
         </div>
         <CalculatedPanel items={calculated} />
       </div>
     </div>
   );
+}
+
+/** The "Worked out for you" panel on the Cattle and Sheep steps */
+function productionPanel(
+  t: TFunction,
+  currency: Currency,
+  p: {
+    kind: Species; flow: HerdFlowResult; breeders: number; sires: number; youngOnHand: number;
+    weightKg: number; pricePerKg: number;
+  },
+): CalculatedItem[] {
+  const money = (v: number, d = 0) => formatCurrency(v, currency, d);
+  const k = p.kind;
+  const items: CalculatedItem[] = [
+    {
+      label: t(`${k}.perYoung` as MessageKey),
+      value: money(p.flow.youngPrice, 2),
+      detail: t('calc.weightTimesPrice', { kg: formatNumber(p.weightKg), price: money(p.pricePerKg, 2) }),
+    },
+  ];
+
+  if (p.breeders === 0) {
+    items.push({ label: t(`${k}.youngPerYear` as MessageKey), value: '—', detail: t(`${k}.noBreeders` as MessageKey) });
+  } else {
+    items.push(
+      {
+        label: t(`${k}.youngPerYear` as MessageKey),
+        value: formatNumber(p.flow.sold),
+        detail: t(`${k}.youngDetail` as MessageKey, {
+          breeders: formatNumber(p.breeders), alive: formatNumber(p.flow.alive), kept: formatNumber(p.flow.kept),
+          sold: formatNumber(p.flow.sold), carried: formatNumber(p.flow.carried),
+        }),
+      },
+      {
+        label: t(`${k}.replaced` as MessageKey),
+        value: formatNumber(p.flow.deaths + p.flow.culled),
+        detail: t(`${k}.replacedDetail` as MessageKey, {
+          deaths: formatNumber(p.flow.deaths), culled: formatNumber(p.flow.culled), price: money(p.flow.cullPrice),
+        }),
+      },
+    );
+  }
+
+  if (p.sires > 0) {
+    items.push({
+      label: t(`${k}.siresBought` as MessageKey),
+      value: formatNumber(p.flow.siresReplaced),
+      detail: t(`${k}.siresDetail` as MessageKey, { n: formatNumber(p.sires), price: money(p.flow.oldSirePrice) }),
+    });
+  }
+
+  items.push({
+    label: t('calc.firstYearIncome'),
+    value: money(p.flow.firstYearIncome),
+    detail: t(`${k}.firstYearDetail` as MessageKey, {
+      onHand: formatNumber(p.youngOnHand), sold: formatNumber(p.flow.sold), culled: formatNumber(p.flow.culled),
+    }),
+  });
+  return items;
 }
 
 // ── Step: Costs ──────────────────────────────────────────────────────────────
@@ -671,8 +723,8 @@ function PeriodCostQuestion({
       <p className="text-sm text-stone-400 mt-3">
         {formatCurrency(result.amount, currency)} × {result.period === 'quarter' ? t('costs.fourQuarters') : t('costs.twelveMonths')} ={' '}
         <span className="text-white font-medium">{t('costs.aYear', { amount: formatCurrency(result.annual, currency) })}</span>
-        {result.perAnimalAnnual != null && (
-          <> · <span className="text-amber-300 font-medium">{t('costs.perAnimalYear', { amount: formatCurrency(result.perAnimalAnnual, currency, 2) })}</span></>
+        {result.perLsuAnnual != null && (
+          <> · <span className="text-amber-300 font-medium">{t('costs.perLsuYear', { amount: formatCurrency(result.perLsuAnnual, currency, 2) })}</span></>
         )}
       </p>
     </div>
@@ -680,16 +732,15 @@ function PeriodCostQuestion({
 }
 
 function CostsStep({
-  values, onChange, derived, headCount, currency,
+  values, onChange, derived, currency,
 }: {
   values: Record<string, string>;
   onChange: (k: string, v: string) => void;
   derived: DerivedValues;
-  headCount: number;
   currency: Currency;
 }) {
   const t = useT();
-  const perAnimal = (v: number | null) => (v == null ? undefined : t('costs.perAnimalYear', { amount: formatCurrency(v, currency, 2) }));
+  const perLsu = (v: number | null) => (v == null ? undefined : t('costs.perLsuYear', { amount: formatCurrency(v, currency, 2) }));
   const aYear = (v: number) => t('costs.aYear', { amount: formatCurrency(v, currency) });
 
   return (
@@ -703,9 +754,15 @@ function CostsStep({
 
           <div className="bg-stone-900 border border-stone-800 rounded-xl px-4 py-1">
             <Question paramKey="labour_cost_per_worker_monthly" values={values} onChange={onChange} currency={currency} />
+            <Question paramKey="ration_per_worker_monthly" values={values} onChange={onChange} currency={currency} />
             <Question paramKey="worker_count" values={values} onChange={onChange} currency={currency} />
             <p className="text-sm text-stone-400 py-3">
-              {t('costs.labourCalc', { monthly: formatCurrency(derived.labourMonthly, currency), workers: formatNumber(derived.workers) })}{' '}
+              {t('costs.labourCalc', {
+                monthly: formatCurrency(derived.labourMonthly, currency),
+                ration: formatCurrency(derived.rationMonthly, currency),
+                workers: formatNumber(derived.workers),
+                pct: LABOUR_ON_COST_PCT,
+              })}{' '}
               <span className="text-amber-300 font-medium">{aYear(derived.labourAnnualTotal)}</span>
             </p>
           </div>
@@ -713,13 +770,84 @@ function CostsStep({
 
         <CalculatedPanel
           items={[
-            { label: t('line.feed'), value: aYear(derived.feed.annual), detail: perAnimal(derived.feed.perAnimalAnnual) },
-            { label: t('line.lick'), value: aYear(derived.lick.annual), detail: perAnimal(derived.lick.perAnimalAnnual) },
-            { label: t('line.vet'), value: aYear(derived.vet.annual), detail: perAnimal(derived.vet.perAnimalAnnual) },
+            { label: t('line.feed'), value: aYear(derived.feed.annual), detail: perLsu(derived.feed.perLsuAnnual) },
+            { label: t('line.lick'), value: aYear(derived.lick.annual), detail: perLsu(derived.lick.perLsuAnnual) },
+            { label: t('line.vet'), value: aYear(derived.vet.annual), detail: perLsu(derived.vet.perLsuAnnual) },
             { label: t('costs.workers'), value: aYear(derived.labourAnnualTotal), detail: t('costs.workersFixed') },
-            { label: t('costs.allCosts'), value: aYear(derived.totalAnnualCosts), detail: perAnimal(derived.totalPerAnimalAnnual) },
           ]}
-          note={headCount > 0 ? t('costs.spreadOver', { n: formatNumber(headCount) }) : t('costs.enterAnimals')}
+          note={derived.lsu > 0
+            ? t('costs.spreadOverLsu', { n: formatNumber(Math.round(derived.lsu * 10) / 10) })
+            : t('costs.enterAnimals')}
+        />
+      </div>
+    </div>
+  );
+}
+
+// ── Step: Other costs ────────────────────────────────────────────────────────
+
+function MoreCostsStep({
+  values, onChange, derived, species, currency,
+}: {
+  values: Record<string, string>;
+  onChange: (k: string, v: string) => void;
+  derived: DerivedValues;
+  species: Record<Species, boolean>;
+  currency: Currency;
+}) {
+  const t = useT();
+  const money = (v: number) => formatCurrency(v, currency);
+  const aYear = (v: number) => t('costs.aYear', { amount: money(v) });
+  const sellingPct = +values.selling_cost_pct || 0;
+  const costInflation = +values.cost_inflation_pct || 0;
+  const priceInflation = +values.price_inflation_pct || 0;
+  const in5Years = (v: number, pct: number) => v * Math.pow(1 + pct / 100, 5);
+  const showCattle = species.cattle || !species.sheep;
+  const showSheep = species.sheep || !species.cattle;
+
+  return (
+    <div>
+      <StepHeader title={t('wizard.step.more')} description={t('more.description')} />
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_280px] gap-6">
+        <div className="space-y-6">
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t('more.sectionRunning')}</h3>
+            {YEARLY_COST_KEYS.map((k) => (
+              <Question key={k} paramKey={`${k}_cost_annual`} values={values} onChange={onChange} currency={currency} />
+            ))}
+          </section>
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t('more.sectionSelling')}</h3>
+            <Question paramKey="selling_cost_pct" values={values} onChange={onChange} currency={currency} />
+            {showCattle && <Question paramKey="cattle_transport_per_head" values={values} onChange={onChange} currency={currency} />}
+            {showSheep && <Question paramKey="sheep_transport_per_head" values={values} onChange={onChange} currency={currency} />}
+          </section>
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t('more.sectionInflation')}</h3>
+            <Question paramKey="price_inflation_pct" values={values} onChange={onChange} currency={currency} />
+            <Question paramKey="cost_inflation_pct" values={values} onChange={onChange} currency={currency} />
+          </section>
+        </div>
+
+        <CalculatedPanel
+          items={[
+            { label: t('more.runningTotal'), value: aYear(derived.yearlyTotal) },
+            { label: t('costs.allCosts'), value: aYear(derived.totalAnnualCosts), detail: t('more.allCostsDetail') },
+            {
+              label: t('more.sellingExample', { amount: money(100000) }),
+              value: money(100000 * sellingPct / 100),
+              detail: t('more.sellingExampleDetail', { pct: formatNumber(sellingPct) }),
+            },
+            {
+              label: t('more.inflationExample'),
+              value: money(in5Years(derived.totalAnnualCosts, costInflation)),
+              detail: t('more.inflationExampleDetail', {
+                now: money(derived.totalAnnualCosts),
+                base: money(100),
+                price: money(in5Years(100, priceInflation)),
+              }),
+            },
+          ]}
         />
       </div>
     </div>
@@ -729,10 +857,12 @@ function CostsStep({
 // ── Step: Check & finish ─────────────────────────────────────────────────────
 
 function ReviewStep({
-  values, derived, headCount, herdCounts, species, currency, onEdit,
+  values, derived, calves, lambs, headCount, herdCounts, species, currency, onEdit,
 }: {
   values: Record<string, string>;
   derived: DerivedValues;
+  calves: HerdFlowResult;
+  lambs: HerdFlowResult;
   headCount: number;
   herdCounts: Record<string, string>;
   species: Record<Species, boolean>;
@@ -741,7 +871,7 @@ function ReviewStep({
 }) {
   const t = useT();
   const money = (v: number, d = 0) => formatCurrency(v, currency, d);
-  const perAnimal = (v: number | null) => (v == null ? '—' : money(v, 2));
+  const perLsu = (v: number | null) => (v == null ? '—' : money(v, 2));
   const perPeriod = (r: PeriodCostResult) =>
     t(r.period === 'quarter' ? 'review.perQuarter' : 'review.perMonth', { amount: money(r.amount) });
 
@@ -752,8 +882,15 @@ function ReviewStep({
       .filter(([, n]) => n > 0)
       .map(([label, n]) => [label, formatNumber(n)] as [string, string]));
 
-  const sections: { title: string; step: StepId; rows: [string, string, boolean?][] }[] = [
-    { title: t('wizard.step.herd'), step: 'herd', rows: [...herdRows, [t('review.totalAnimals'), formatNumber(headCount), true]] },
+  type Row = [string, string, boolean?];
+  const sections: { title: string; step: StepId; rows: Row[] }[] = [
+    {
+      title: t('wizard.step.herd'), step: 'herd', rows: [
+        ...herdRows,
+        [t('review.totalAnimals'), formatNumber(headCount), true],
+        [t('review.lsu'), formatNumber(Math.round(derived.lsu * 10) / 10)],
+      ],
+    },
     ...(species.cattle || !species.sheep ? [{
       title: t('species.cattle'), step: 'cattle' as StepId, rows: [
         [paramLabel(t, 'cattle_calving_rate_pct'), `${values.cattle_calving_rate_pct}%`],
@@ -761,8 +898,12 @@ function ReviewStep({
         [t('review.calvesSold'), `${values.cattle_calves_sold_pct}%`],
         [t('review.tollyWeight'), `${values.cattle_tolly_sale_weight_kg} kg`],
         [t('review.pricePerKg'), money(+values.cattle_tolly_price_per_kg || 0, 2)],
-        [t('cattle.perTolly'), money(derived.tollyPricePerHead, 2), true],
-      ] as [string, string, boolean?][],
+        [paramLabel(t, 'cattle_cow_mortality_pct'), `${values.cattle_cow_mortality_pct}%`],
+        [paramLabel(t, 'cattle_cow_cull_pct'), `${values.cattle_cow_cull_pct}%`],
+        [t('review.cullPrice'), money(calves.cullPrice)],
+        [paramLabel(t, 'cattle_bull_price'), money(+values.cattle_bull_price || 0)],
+        [t('cattle.perYoung'), money(calves.youngPrice, 2), true],
+      ] as Row[],
     }] : []),
     ...(species.sheep || !species.cattle ? [{
       title: t('species.sheep'), step: 'sheep' as StepId, rows: [
@@ -771,21 +912,42 @@ function ReviewStep({
         [t('review.lambsSold'), `${values.sheep_lambs_sold_pct}%`],
         [t('review.lambWeight'), `${values.sheep_lamb_sale_weight_kg} kg`],
         [t('review.pricePerKg'), money(+values.sheep_lamb_price_per_kg || 0, 2)],
-        [t('sheep.perLamb'), money(derived.lambPricePerHead, 2), true],
-      ] as [string, string, boolean?][],
+        [paramLabel(t, 'sheep_ewe_mortality_pct'), `${values.sheep_ewe_mortality_pct}%`],
+        [paramLabel(t, 'sheep_ewe_cull_pct'), `${values.sheep_ewe_cull_pct}%`],
+        [t('review.cullPrice'), money(lambs.cullPrice)],
+        [paramLabel(t, 'sheep_ram_price'), money(+values.sheep_ram_price || 0)],
+        [t('sheep.perYoung'), money(lambs.youngPrice, 2), true],
+      ] as Row[],
     }] : []),
+    {
+      title: t('more.sectionSelling'), step: 'more', rows: [
+        [paramLabel(t, 'selling_cost_pct'), `${values.selling_cost_pct}%`],
+        ...(species.cattle || !species.sheep ? [[paramLabel(t, 'cattle_transport_per_head'), money(+values.cattle_transport_per_head || 0)] as Row] : []),
+        ...(species.sheep || !species.cattle ? [[paramLabel(t, 'sheep_transport_per_head'), money(+values.sheep_transport_per_head || 0)] as Row] : []),
+        [paramLabel(t, 'price_inflation_pct'), `${values.price_inflation_pct}%`],
+        [paramLabel(t, 'cost_inflation_pct'), `${values.cost_inflation_pct}%`],
+      ],
+    },
   ];
 
-  const costRows = [
-    { label: t('line.feed'), input: perPeriod(derived.feed), annual: derived.feed.annual, perAnimal: derived.feed.perAnimalAnnual },
-    { label: t('line.lick'), input: perPeriod(derived.lick), annual: derived.lick.annual, perAnimal: derived.lick.perAnimalAnnual },
-    { label: t('line.vet'), input: perPeriod(derived.vet), annual: derived.vet.annual, perAnimal: derived.vet.perAnimalAnnual },
+  const costRows: { label: string; input: string; annual: number; perLsu: number | null; step: StepId }[] = [
+    { label: t('line.feed'), input: perPeriod(derived.feed), annual: derived.feed.annual, perLsu: derived.feed.perLsuAnnual, step: 'costs' },
+    { label: t('line.lick'), input: perPeriod(derived.lick), annual: derived.lick.annual, perLsu: derived.lick.perLsuAnnual, step: 'costs' },
+    { label: t('line.vet'), input: perPeriod(derived.vet), annual: derived.vet.annual, perLsu: derived.vet.perLsuAnnual, step: 'costs' },
     {
       label: t('costs.workers'),
-      input: t('review.workersInput', { n: formatNumber(derived.workers), amount: money(derived.labourMonthly) }),
+      input: t('review.workersInput', { n: formatNumber(derived.workers), amount: money(derived.labourMonthly), ration: money(derived.rationMonthly) }),
       annual: derived.labourAnnualTotal,
-      perAnimal: headCount > 0 ? derived.labourAnnualTotal / headCount : null,
+      perLsu: derived.lsu > 0 ? derived.labourAnnualTotal / derived.lsu : null,
+      step: 'costs',
     },
+    ...YEARLY_COST_KEYS.map((k) => ({
+      label: paramLabel(t, `${k}_cost_annual`),
+      input: t('costs.aYear', { amount: money(derived.yearly[k]) }),
+      annual: derived.yearly[k],
+      perLsu: derived.lsu > 0 ? derived.yearly[k] / derived.lsu : null,
+      step: 'more' as StepId,
+    })),
   ];
 
   const EditLink = ({ step }: { step: StepId }) => (
@@ -798,7 +960,7 @@ function ReviewStep({
     <div>
       <StepHeader title={t('wizard.step.review')} description={t('review.description')} />
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-5">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 mb-5">
         {sections.map((s) => (
           <div key={s.title} className="bg-stone-900 border border-stone-800 rounded-xl p-4">
             <div className="flex items-center justify-between mb-3">
@@ -809,7 +971,7 @@ function ReviewStep({
               {s.rows.map(([k, v, highlight]) => (
                 <div key={k} className={cn('flex justify-between gap-3', highlight && 'pt-1.5 border-t border-stone-800')}>
                   <dt className={highlight ? 'text-amber-300' : 'text-stone-300'}>{k}</dt>
-                  <dd className={highlight ? 'text-amber-300 font-semibold' : 'text-white'}>{v}</dd>
+                  <dd className={cn('text-right', highlight ? 'text-amber-300 font-semibold' : 'text-white')}>{v}</dd>
                 </div>
               ))}
             </dl>
@@ -819,7 +981,7 @@ function ReviewStep({
 
       <div className="bg-stone-900 border border-stone-800 rounded-xl p-4">
         <div className="flex items-center justify-between mb-3">
-          <h3 className="text-base font-semibold text-white">{t('wizard.step.costs')}</h3>
+          <h3 className="text-base font-semibold text-white">{t('review.costsTitle')}</h3>
           <EditLink step="costs" />
         </div>
         {/* Phone: stacked cards. Wider screens: a table. */}
@@ -828,7 +990,7 @@ function ReviewStep({
             <div key={r.label} className="border-b border-stone-800 pb-3">
               <p className="text-white font-medium">{r.label}</p>
               <p className="text-sm text-stone-400">{t('review.youEntered', { input: r.input })}</p>
-              <p className="text-sm text-stone-200">{t('costs.aYear', { amount: money(r.annual) })} · <span className="text-amber-300">{t('review.perAnimal', { amount: perAnimal(r.perAnimal) })}</span></p>
+              <p className="text-sm text-stone-200">{t('costs.aYear', { amount: money(r.annual) })} · <span className="text-amber-300">{t('review.perLsu', { amount: perLsu(r.perLsu) })}</span></p>
             </div>
           ))}
           <p className="text-white font-semibold">{t('review.allCostsYear', { amount: money(derived.totalAnnualCosts) })}</p>
@@ -839,7 +1001,7 @@ function ReviewStep({
               <th className="font-normal pb-2">{t('review.colCost')}</th>
               <th className="font-normal pb-2">{t('review.colEntered')}</th>
               <th className="font-normal pb-2 text-right">{t('review.colYear')}</th>
-              <th className="font-normal pb-2 text-right">{t('review.colPerAnimal')}</th>
+              <th className="font-normal pb-2 text-right">{t('review.colPerLsu')}</th>
             </tr>
           </thead>
           <tbody>
@@ -848,13 +1010,13 @@ function ReviewStep({
                 <td className="py-2 text-white">{r.label}</td>
                 <td className="py-2 text-stone-300">{r.input}</td>
                 <td className="py-2 text-right text-white">{money(r.annual)}</td>
-                <td className="py-2 text-right text-amber-300">{perAnimal(r.perAnimal)}</td>
+                <td className="py-2 text-right text-amber-300">{perLsu(r.perLsu)}</td>
               </tr>
             ))}
             <tr className="border-t border-stone-600 font-semibold">
               <td className="py-2 text-white" colSpan={2}>{t('costs.allCosts')}</td>
               <td className="py-2 text-right text-white">{money(derived.totalAnnualCosts)}</td>
-              <td className="py-2 text-right text-amber-300">{perAnimal(derived.totalPerAnimalAnnual)}</td>
+              <td className="py-2 text-right text-amber-300">{perLsu(derived.totalPerLsuAnnual)}</td>
             </tr>
           </tbody>
         </table>

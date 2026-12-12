@@ -8,15 +8,44 @@ import { toast } from 'sonner';
 import { TrendingUp, TrendingDown, Loader2, ChevronDown, ChevronUp, Trash2, RefreshCw } from 'lucide-react';
 import { forecastsApi } from '@/lib/api/forecasts';
 import { PageLoader, ErrorMessage } from '@/components/ui/Feedback';
-import { cn, formatCurrency as formatAmount, formatDate } from '@/lib/utils';
+import { cn, formatCurrency as formatAmount, formatDate, formatNumber } from '@/lib/utils';
 import { useFarmStore } from '@/store/farmStore';
 import { usePreferences, useT, type TFunction } from '@/components/PreferencesProvider';
+import type { MessageKey } from '@/lib/i18n';
 import type { Currency } from '@/types/farm';
 import type { Forecast, ForecastLineItem, ForecastSummary, ForecastYear } from '@/types/forecast';
 
 const YEAR_OPTIONS = [3, 5, 10];
-/** The order costs are listed in, whatever order the server returns them */
-const EXPENSE_ORDER = ['Feed', 'Lick', 'Veterinary', 'Labour'];
+/** The order lines are listed in, whatever order the server returns them */
+const CATEGORY_ORDER = ['Cattle Sales', 'Sheep Sales', 'Feed', 'Lick', 'Veterinary', 'Labour', 'Running Costs', 'Animal Purchases', 'Selling Costs'];
+const KEY_ORDER = [
+  'tolliesOnHand', 'calvesSold', 'cullCows', 'oldBulls', 'lambsOnHand', 'lambsSold', 'cullEwes', 'oldRams',
+  'labour', 'rations', 'labourOnCost', 'bullsBought', 'ramsBought', 'transport', 'sellingPct',
+];
+const YEARLY_ORDER = ['fuel', 'repairs', 'insurance', 'electricity', 'admin'];
+
+/** The JSON details stored in a line's description, or null for old plain-text lines */
+function lineDetails(item: ForecastLineItem): Record<string, unknown> | null {
+  try {
+    const d = JSON.parse(item.description);
+    return d && typeof d === 'object' ? d : null;
+  } catch {
+    return null;
+  }
+}
+
+function lineSortKey(item: ForecastLineItem): number {
+  const d = lineDetails(item);
+  const cat = CATEGORY_ORDER.indexOf(item.category);
+  const key = d ? KEY_ORDER.indexOf(String(d.k)) : -1;
+  const sub = d?.k === 'yearlyCost' ? YEARLY_ORDER.indexOf(String(d.c)) : d?.sp === 'sheep' ? 1 : 0;
+  return (cat < 0 ? 99 : cat) * 10000 + (key < 0 ? 99 : key) * 100 + Math.max(sub, 0);
+}
+
+const byLineOrder = (a: ForecastLineItem, b: ForecastLineItem) => lineSortKey(a) - lineSortKey(b);
+
+/** Whole numbers as they are, fractions (bulls replaced over their working life) to 2 decimals */
+const qty = (n: number) => (Number.isInteger(n) ? formatNumber(n) : n.toLocaleString('en-ZA', { maximumFractionDigits: 2 }));
 
 function useMoney() {
   const currency: Currency = useFarmStore((s) => s.activeFarm?.currency ?? 'ZAR');
@@ -31,29 +60,54 @@ type Money = ReturnType<typeof useMoney>;
  * plain English text, which is shown as it is.
  */
 function describeLine(item: ForecastLineItem, t: TFunction, money: Money): string {
-  let d: Record<string, unknown>;
-  try {
-    d = JSON.parse(item.description);
-  } catch {
-    return item.description;
-  }
-  if (!d || typeof d !== 'object') return item.description;
+  const d = lineDetails(item);
+  if (!d) return item.description;
   const n = (v: unknown) => Number(v) || 0;
   switch (d.k) {
     case 'tolliesOnHand':
     case 'calvesSold':
     case 'lambsOnHand':
     case 'lambsSold':
+    case 'cullCows':
+    case 'oldBulls':
+    case 'cullEwes':
+    case 'oldRams':
       return t(`line.${d.k}`, { kg: n(d.kg).toLocaleString('en-ZA'), ppk: money(n(d.ppk), 2) });
+    case 'bullsBought':
+    case 'ramsBought':
+      return t(`line.${d.k}`, { price: money(n(d.price)) });
+    case 'transport':
+      return t(d.sp === 'sheep' ? 'line.transportSheep' : 'line.transportCattle', { per: money(n(d.per), 2) });
+    case 'sellingPct':
+      return t('line.sellingPct', { pct: n(d.pct).toLocaleString('en-ZA'), sales: money(n(d.sales)) });
     case 'periodCost': {
       const name = d.c === 'feed' ? t('line.feed') : d.c === 'lick' ? t('line.lick') : t('line.vet');
       return t(d.p === 'quarter' ? 'line.costQuarter' : 'line.costMonth', { name, amount: money(n(d.amt)) });
     }
+    case 'yearlyCost':
+      return t('line.yearlyCost', { name: t(`line.yearly.${String(d.c)}` as MessageKey) });
     case 'labour':
-      return t('line.labour', { n: n(d.n), amount: money(n(d.m)) });
+    case 'rations':
+      return t(`line.${d.k}`, { n: n(d.n), amount: money(n(d.m)) });
+    case 'labourOnCost':
+      return t('line.labourOnCost', { pct: n(d.pct).toLocaleString('en-ZA') });
     default:
       return item.description;
   }
+}
+
+/** The small "how many × what price" line under a forecast line, or null when there is nothing to multiply */
+function quantityLine(item: ForecastLineItem, t: TFunction, money: Money): string | null {
+  const d = lineDetails(item);
+  const k = d?.k;
+  if (k === 'yearlyCost' || k === 'labourOnCost' || k === 'sellingPct') return null;
+  if (k === 'periodCost') {
+    return d?.pl == null ? null : t('forecast.lsuTimes', { n: qty(item.quantity), price: money(item.unitPrice, 2) });
+  }
+  if (k === 'labour' || k === 'rations' || item.category === 'Labour') {
+    return t('forecast.workersTimes', { n: qty(item.quantity), price: money(item.unitPrice, 2) });
+  }
+  return t('forecast.animalsTimes', { n: qty(item.quantity), price: money(item.unitPrice, 2) });
 }
 
 export default function ForecastPage() {
@@ -337,10 +391,8 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
   const money = useMoney();
   const t = useT();
   const positive = year.netProfit >= 0;
-  const income = year.lineItems.filter((l) => l.type === 'income');
-  const expenses = year.lineItems
-    .filter((l) => l.type === 'expense')
-    .sort((a, b) => EXPENSE_ORDER.indexOf(a.category) - EXPENSE_ORDER.indexOf(b.category));
+  const income = year.lineItems.filter((l) => l.type === 'income').sort(byLineOrder);
+  const expenses = year.lineItems.filter((l) => l.type === 'expense').sort(byLineOrder);
 
   return (
     <div className="bg-stone-900 border border-stone-800 rounded-xl overflow-hidden">
@@ -366,6 +418,12 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
               {money(Math.abs(year.netProfit))}
             </span>
           </div>
+          {year.profitPerHa != null && (
+            <div>
+              <span className="text-stone-400 text-sm block">{t('forecast.perHa')}</span>
+              <span className={cn('font-medium', year.profitPerHa >= 0 ? 'text-emerald-400' : 'text-red-400')}>{money(year.profitPerHa)}</span>
+            </div>
+          )}
         </div>
         <span className="inline-flex items-center gap-1 text-sm text-amber-400 font-medium">
           {expanded ? t('forecast.hideDetails') : t('forecast.showDetails')}
@@ -375,6 +433,7 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
 
       {expanded && (
         <div className="px-4 sm:px-5 pb-5 border-t border-stone-800">
+          <YearSafety year={year} planned={income.reduce((s, l) => s + l.quantity, 0)} />
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4">
             <div>
               <h4 className="text-base font-semibold text-white mb-3">{t('forecast.moneyIn')}</h4>
@@ -384,7 +443,7 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
                   <div key={item.id} className="flex items-start justify-between gap-4 text-base">
                     <div className="min-w-0">
                       <p className="text-stone-200">{describeLine(item, t, money)}</p>
-                      <p className="text-stone-400 text-sm">{t('forecast.animalsTimes', { n: item.quantity.toLocaleString('en-ZA'), price: money(item.unitPrice, 2) })}</p>
+                      <p className="text-stone-400 text-sm">{quantityLine(item, t, money)}</p>
                     </div>
                     <span className="text-emerald-400 font-medium whitespace-nowrap">{money(item.amount)}</span>
                   </div>
@@ -398,11 +457,7 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
                   <div key={item.id} className="flex items-start justify-between gap-4 text-base">
                     <div className="min-w-0">
                       <p className="text-stone-200">{describeLine(item, t, money)}</p>
-                      <p className="text-stone-400 text-sm">
-                        {t(item.category === 'Labour' ? 'forecast.workersTimes' : 'forecast.animalsTimes', {
-                          n: item.quantity.toLocaleString('en-ZA'), price: money(item.unitPrice, 2),
-                        })}
-                      </p>
+                      {quantityLine(item, t, money) && <p className="text-stone-400 text-sm">{quantityLine(item, t, money)}</p>}
                     </div>
                     <span className="text-red-400 font-medium whitespace-nowrap">{money(item.amount)}</span>
                   </div>
@@ -416,3 +471,45 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
   );
 }
 
+/** Break-even, margin of safety, profit per hectare and the herd at the start of the year */
+function YearSafety({ year, planned }: { year: ForecastYear; planned: number }) {
+  const money = useMoney();
+  const t = useT();
+  const hasSafety = year.marginOfSafetyPct != null || year.breakEvenIncome != null;
+  const herd = Object.entries(year.herd ?? {}).filter(([, n]) => n > 0);
+  // Forecasts made before these results were stored have none of them
+  if (!hasSafety && year.profitPerHa == null && herd.length === 0) return null;
+
+  const pct = year.marginOfSafetyPct;
+  return (
+    <div className="mt-4 rounded-xl bg-amber-500/5 border border-amber-500/20 p-4 space-y-2 text-base">
+      <h4 className="font-semibold text-amber-300">{t('forecast.safetyTitle')}</h4>
+      {year.breakEvenIncome != null ? (
+        <>
+          <p className="text-stone-200">{t('forecast.breakEven', { amount: money(year.breakEvenIncome) })}</p>
+          {pct != null && (
+            <p className={cn('font-medium', pct >= 0 ? 'text-emerald-400' : 'text-red-400')}>
+              {pct >= 0
+                ? t('forecast.marginOfSafety', { pct: formatNumber(pct) })
+                : t('forecast.marginShort', { pct: formatNumber(-pct) })}
+            </p>
+          )}
+          {year.breakEvenHead != null && (
+            <p className="text-stone-300">{t('forecast.breakEvenHead', { n: qty(Math.ceil(year.breakEvenHead)), planned: qty(planned) })}</p>
+          )}
+        </>
+      ) : year.totalIncome > 0 && year.lsu != null ? (
+        <p className="text-red-400 font-medium">{t('forecast.noContribution')}</p>
+      ) : null}
+      {year.profitPerHa != null && <p className="text-stone-300">{t('forecast.profitPerHa', { amount: money(year.profitPerHa) })}</p>}
+      {herd.length > 0 && (
+        <p className="text-stone-300">
+          {t('forecast.herdAtStart', { lsu: formatNumber(Math.round((year.lsu ?? 0) * 10) / 10) })}{' '}
+          <span className="text-stone-200">
+            {herd.map(([key, n]) => `${formatNumber(n)} ${t(`cat.${key.split('_')[1]}` as MessageKey).toLowerCase()}`).join(' · ')}
+          </span>
+        </p>
+      )}
+    </div>
+  );
+}
