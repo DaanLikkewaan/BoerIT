@@ -11,6 +11,7 @@ import { PageLoader, ErrorMessage } from '@/components/ui/Feedback';
 import { cn, formatCurrency as formatAmount, formatDate, formatNumber } from '@/lib/utils';
 import { useFarmStore } from '@/store/farmStore';
 import { usePreferences, useT, type TFunction } from '@/components/PreferencesProvider';
+import { SALE_CLASSES } from '@/constants/livestock';
 import type { MessageKey } from '@/lib/i18n';
 import type { Currency } from '@/types/farm';
 import type { Forecast, ForecastLineItem, ForecastSummary, ForecastYear } from '@/types/forecast';
@@ -19,10 +20,12 @@ const YEAR_OPTIONS = [3, 5, 10];
 /** The order lines are listed in, whatever order the server returns them */
 const CATEGORY_ORDER = ['Cattle Sales', 'Sheep Sales', 'Feed', 'Lick', 'Veterinary', 'Labour', 'Running Costs', 'Animal Purchases', 'Selling Costs'];
 const KEY_ORDER = [
+  'sale',
   'tolliesOnHand', 'calvesSold', 'cullCows', 'oldBulls', 'lambsOnHand', 'lambsSold', 'cullEwes', 'oldRams',
-  'labour', 'rations', 'labourOnCost', 'bullsBought', 'ramsBought', 'transport', 'sellingPct',
+  'labour', 'rations', 'labourOnCost', 'bullsBought', 'ramsBought', 'transport', 'commission', 'levies', 'sellingPct',
 ];
 const YEARLY_ORDER = ['fuel', 'repairs', 'insurance', 'electricity', 'admin'];
+const SALE_ORDER = SALE_CLASSES.map((c) => c.key as string);
 
 /** The JSON details stored in a line's description, or null for old plain-text lines */
 function lineDetails(item: ForecastLineItem): Record<string, unknown> | null {
@@ -38,7 +41,9 @@ function lineSortKey(item: ForecastLineItem): number {
   const d = lineDetails(item);
   const cat = CATEGORY_ORDER.indexOf(item.category);
   const key = d ? KEY_ORDER.indexOf(String(d.k)) : -1;
-  const sub = d?.k === 'yearlyCost' ? YEARLY_ORDER.indexOf(String(d.c)) : d?.sp === 'sheep' ? 1 : 0;
+  const sub = d?.k === 'yearlyCost' ? YEARLY_ORDER.indexOf(String(d.c))
+    : d?.k === 'sale' ? SALE_ORDER.indexOf(String(d.c))
+    : d?.sp === 'sheep' ? 1 : 0;
   return (cat < 0 ? 99 : cat) * 10000 + (key < 0 ? 99 : key) * 100 + Math.max(sub, 0);
 }
 
@@ -78,6 +83,17 @@ function describeLine(item: ForecastLineItem, t: TFunction, money: Money): strin
       return t(`line.${d.k}`, { price: money(n(d.price)) });
     case 'transport':
       return t(d.sp === 'sheep' ? 'line.transportSheep' : 'line.transportCattle', { per: money(n(d.per), 2) });
+    case 'sale':
+      return t('line.sale', {
+        name: t(`sale.${String(d.sp)}.${String(d.c)}` as MessageKey),
+        channel: t(d.ch === 'abattoir' ? 'line.channel.abattoir' : 'line.channel.auction'),
+        kg: n(d.kg).toLocaleString('en-ZA'),
+        basis: t(d.b === 'carcass' ? 'sale.basis.carcass' : 'sale.basis.live'),
+        ppk: money(n(d.ppk), 2),
+      });
+    case 'commission':
+    case 'levies':
+      return t(`line.${d.k}`, { pct: n(d.pct).toLocaleString('en-ZA'), sales: money(n(d.sales)) });
     case 'sellingPct':
       return t('line.sellingPct', { pct: n(d.pct).toLocaleString('en-ZA'), sales: money(n(d.sales)) });
     case 'periodCost': {
@@ -100,7 +116,7 @@ function describeLine(item: ForecastLineItem, t: TFunction, money: Money): strin
 function quantityLine(item: ForecastLineItem, t: TFunction, money: Money): string | null {
   const d = lineDetails(item);
   const k = d?.k;
-  if (k === 'yearlyCost' || k === 'labourOnCost' || k === 'sellingPct') return null;
+  if (k === 'yearlyCost' || k === 'labourOnCost' || k === 'sellingPct' || k === 'commission' || k === 'levies') return null;
   if (k === 'periodCost') {
     return d?.pl == null ? null : t('forecast.lsuTimes', { n: qty(item.quantity), price: money(item.unitPrice, 2) });
   }

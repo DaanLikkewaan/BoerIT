@@ -35,6 +35,23 @@ public class ForecastsController(IForecastService forecastService) : Authenticat
             MapToFullResponse(forecast));
     }
 
+    /// <summary>
+    /// Runs the forecast on the wizard's unsaved values without storing it, and
+    /// returns the herd flow and sales per species next to the yearly totals.
+    /// </summary>
+    [HttpPost("preview")]
+    public async Task<IActionResult> Preview(Guid farmId, [FromBody] PreviewForecastRequest request)
+    {
+        var years = Math.Clamp(request.Years ?? 5, 1, 20);
+        var preview = await forecastService.PreviewAsync(farmId, CurrentUserId, years, request.Parameters, request.Herd);
+        return Ok(new
+        {
+            years = preview.Years.Select(y => MapYear(y.Year)),
+            cattle = new { years = preview.Years.Select(y => y.Cattle), sales = preview.Settings.Cattle.Sales.Values },
+            sheep = new { years = preview.Years.Select(y => y.Sheep), sales = preview.Settings.Sheep.Sales.Values },
+        });
+    }
+
     [HttpDelete("{forecastId:guid}")]
     public async Task<IActionResult> DeleteForecast(Guid farmId, Guid forecastId)
     {
@@ -47,12 +64,13 @@ public class ForecastsController(IForecastService forecastService) : Authenticat
 
     private static ForecastResponse MapToFullResponse(Forecast f) =>
         new(f.Id, f.FarmId, f.GeneratedAt, f.BaseYear, f.ForecastYears, f.Status,
-            f.Years.Select(y => new ForecastYearResponse(
-                y.Id, y.Year, y.TotalIncome, y.TotalExpenses, y.NetProfit,
-                y.Lsu, y.BreakEvenIncome, y.MarginOfSafetyPct, y.BreakEvenHead, y.ProfitPerHa,
-                y.Herd is null ? null : JsonSerializer.Deserialize<Dictionary<string, int>>(y.Herd),
-                y.LineItems.Select(l => new ForecastLineItemResponse(
-                    l.Id, l.Category, l.Enterprise, l.Description, l.Quantity, l.UnitPrice, l.Amount, l.Type
-                )).ToList()
+            f.Years.Select(MapYear).ToList());
+
+    private static ForecastYearResponse MapYear(ForecastYear y) =>
+        new(y.Id, y.Year, y.TotalIncome, y.TotalExpenses, y.NetProfit,
+            y.Lsu, y.BreakEvenIncome, y.MarginOfSafetyPct, y.BreakEvenHead, y.ProfitPerHa,
+            y.Herd is null ? null : JsonSerializer.Deserialize<Dictionary<string, int>>(y.Herd),
+            y.LineItems.Select(l => new ForecastLineItemResponse(
+                l.Id, l.Category, l.Enterprise, l.Description, l.Quantity, l.UnitPrice, l.Amount, l.Type
             )).ToList());
 }
