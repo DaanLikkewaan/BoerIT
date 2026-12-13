@@ -19,7 +19,7 @@ export interface LivestockGroup {
 }
 
 export type LivestockCategory =
-  | 'cow' | 'bull' | 'tolly' | 'heifer'   // cattle
+  | 'cow' | 'bull' | 'tolly' | 'heifer' | 'ox'   // cattle
   | 'ewe' | 'ram' | 'lamb' | 'hogget';    // sheep
 
 export interface UpsertParametersPayload {

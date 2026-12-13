@@ -2,6 +2,16 @@ namespace BoerIT.Server.DTOs;
 
 public record GenerateForecastRequest(int ForecastYears);
 
+/// <summary>
+/// Unsaved changes from the setup wizard. Parameters override the saved ones
+/// (null clears one, e.g. back to the market price); Herd replaces the saved
+/// herd counts when given ({ "cattle_cow": 120, ... }).
+/// </summary>
+public record PreviewForecastRequest(
+    int? Years,
+    Dictionary<string, string?>? Parameters,
+    Dictionary<string, int>? Herd);
+
 public record ForecastSummaryResponse(
     Guid Id,
     Guid FarmId,

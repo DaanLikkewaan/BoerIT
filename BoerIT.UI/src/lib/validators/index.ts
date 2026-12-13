@@ -62,7 +62,7 @@ export const farmSchema = z.object({
 
 export const livestockGroupSchema = z.object({
   species: z.enum(['cattle', 'sheep']),
-  category: z.enum(['cow', 'bull', 'tolly', 'heifer', 'ewe', 'ram', 'lamb', 'hogget']),
+  category: z.enum(['cow', 'bull', 'tolly', 'heifer', 'ox', 'ewe', 'ram', 'lamb', 'hogget']),
   currentCount: z.number().int().min(0, 'Count cannot be negative'),
   targetCount: z.number().int().min(0).optional(),
   averageAgeMonths: z.number().min(0).optional(),

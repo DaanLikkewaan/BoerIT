@@ -9,8 +9,9 @@
  *  - The herd step lists every animal type with its own "How many?" box —
  *    no dropdowns or re-used forms.
  *  - The Cattle / Sheep steps only appear for the animals the farm keeps.
- *  - Calculated values (price per animal, culls and replacements, yearly and
- *    per-LSU costs) are shown live beside the inputs.
+ *  - Calculated values are shown live beside the inputs. Cost totals are
+ *    added up here; the herd flow and sales come from the server's forecast
+ *    engine (POST /forecasts/preview), so they match the forecast exactly.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -20,16 +21,21 @@ import { toast } from 'sonner';
 import { Loader2, Check, ArrowLeft, ArrowRight, Calculator, CloudCheck, Info } from 'lucide-react';
 
 import { parametersApi } from '@/lib/api/parameters';
-import { DEFAULT_PARAMETERS, PARAMETER_DEFS, CATTLE_CATEGORIES, SHEEP_CATEGORIES, YEARLY_COST_KEYS, LABOUR_ON_COST_PCT } from '@/constants/livestock';
-import { useT, type TFunction } from '@/components/PreferencesProvider';
+import { forecastsApi } from '@/lib/api/forecasts';
+import {
+  DEFAULT_PARAMETERS, PARAMETER_DEFS, CATTLE_CATEGORIES, SHEEP_CATEGORIES, YEARLY_COST_KEYS, LABOUR_ON_COST_PCT,
+  SALE_CLASSES, OX_WEIGHTS, type SaleChannel,
+} from '@/constants/livestock';
+import { usePreferences, useT, type TFunction } from '@/components/PreferencesProvider';
 import type { MessageKey } from '@/lib/i18n';
 import { ApiError } from '@/lib/api/client';
 import { PageLoader } from '@/components/ui/Feedback';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { useFarmCurrency } from '@/store/farmStore';
-import { deriveValues, herdFlow, herdLsu, type DerivedValues, type HerdFlowResult, type PeriodCostResult } from '@/lib/calculations';
-import { cn, currencySymbol, formatCurrency, formatNumber } from '@/lib/utils';
+import { deriveValues, herdLsu, type DerivedValues, type PeriodCostResult } from '@/lib/calculations';
+import { cn, currencySymbol, formatCurrency, formatDate, formatNumber } from '@/lib/utils';
 import type { Currency } from '@/types/farm';
+import type { ForecastPreview, SaleTerms, SpeciesPreview } from '@/types/forecast';
 import type { FarmParameter, LivestockCategory, LivestockGroup } from '@/types/parameters';
 
 type Species = 'cattle' | 'sheep';
@@ -45,6 +51,28 @@ const SPECIES_CATEGORIES = { cattle: CATTLE_CATEGORIES, sheep: SHEEP_CATEGORIES 
 const herdKey = (species: Species, category: string) => `${species}_${category}`;
 
 const AUTOSAVE_DELAY_MS = 800;
+const PREVIEW_DELAY_MS = 400;
+
+/**
+ * Edit value meaning "remove this saved setting". Used for a farmer's own sale
+ * price: removing it brings back the NAU market price.
+ */
+const CLEARED = '\u0000cleared';
+
+const DEFAULT_KEYS = new Set<string>(DEFAULT_PARAMETERS.map((d) => d.parameterKey));
+
+/** Whole numbers as they are, fractions (bulls bought over their working life) to 2 decimals */
+const qty = (n: number) => (Number.isInteger(n) ? formatNumber(n) : n.toLocaleString('en-ZA', { maximumFractionDigits: 2 }));
+
+/** The value after it has stopped changing for `delay` ms */
+function useDebounced<T>(value: T, delay: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delay);
+    return () => clearTimeout(timer);
+  }, [value, delay]);
+  return debounced;
+}
 
 export default function FarmSetupPage() {
   const { farmId } = useParams<{ farmId: string }>();
@@ -86,11 +114,13 @@ export default function FarmSetupPage() {
 
   const values = useMemo(() => {
     const merged: Record<string, string> = {};
-    for (const def of DEFAULT_PARAMETERS) {
-      merged[def.parameterKey] =
-        parameters.find((p) => p.parameterKey === def.parameterKey)?.parameterValue ?? def.parameterValue;
+    for (const def of DEFAULT_PARAMETERS) merged[def.parameterKey] = def.parameterValue;
+    for (const p of parameters) merged[p.parameterKey] = p.parameterValue;
+    for (const [k, v] of Object.entries(paramEdits)) {
+      if (v === CLEARED) delete merged[k];
+      else merged[k] = v;
     }
-    return { ...merged, ...paramEdits };
+    return merged;
   }, [parameters, paramEdits]);
 
   const headCount = (Object.keys(species) as Species[])
@@ -102,8 +132,22 @@ export default function FarmSetupPage() {
     (['cattle', 'sheep'] as Species[]).flatMap((s) => SPECIES_CATEGORIES[s].map((c) => [herdKey(s, c.value), count(s, c.value)])),
   ));
   const derived = deriveValues(values, lsu);
-  const calves = herdFlow(values, 'cattle', count('cattle', 'cow'), count('cattle', 'bull'), count('cattle', 'tolly'));
-  const lambs = herdFlow(values, 'sheep', count('sheep', 'ewe'), count('sheep', 'ram'), count('sheep', 'lamb'));
+
+  // ── Preview: the server's forecast engine on the values as typed ───────────
+  const previewRequest = useMemo(() => JSON.stringify({
+    years: 5,
+    parameters: Object.fromEntries(Object.entries(paramEdits).map(([k, v]) => [k, v === CLEARED ? null : v])),
+    herd: Object.fromEntries((['cattle', 'sheep'] as Species[]).flatMap((s) =>
+      SPECIES_CATEGORIES[s].map((c) => [herdKey(s, c.value), species[s] ? parseInt(herdCounts[herdKey(s, c.value)] || '0', 10) : 0]))),
+  }), [paramEdits, herdCounts, species]);
+  const debouncedRequest = useDebounced(previewRequest, PREVIEW_DELAY_MS);
+  const wantsPreview = stepId === 'cattle' || stepId === 'sheep' || stepId === 'review';
+  const { data: preview, error: previewError, isValidating: previewLoading } = useSWR<ForecastPreview>(
+    wantsPreview && !livestockLoading && initialised.current ? ['preview', farmId, debouncedRequest] : null,
+    () => forecastsApi.preview(farmId, JSON.parse(debouncedRequest)),
+    { keepPreviousData: true, revalidateOnFocus: false },
+  );
+  const previewBusy = previewLoading || previewRequest !== debouncedRequest;
 
   // Only show the steps that apply to this farm
   const steps: StepId[] = [
@@ -119,13 +163,29 @@ export default function FarmSetupPage() {
   // ── Saving ─────────────────────────────────────────────────────────────────
   const saveParams = useCallback(async (edits: Record<string, string>) => {
     if (Object.keys(edits).length === 0) return;
-    const payload = DEFAULT_PARAMETERS.map((def) => ({
+    const payload: FarmParameter[] = DEFAULT_PARAMETERS.map((def) => ({
       parameterKey: def.parameterKey,
       parameterValue: (edits[def.parameterKey] ?? values[def.parameterKey]) || '0',
       unit: def.unit.replace('{cur}', currency),
       category: def.category,
     }));
-    await parametersApi.upsert(farmId, { parameters: payload });
+    // Settings only stored when the farmer enters them: their own sale prices
+    const optional = Object.entries(edits).filter(([k, v]) => !DEFAULT_KEYS.has(k) && v !== CLEARED && v !== '');
+    for (const [key, value] of optional) {
+      payload.push({
+        parameterKey: key,
+        parameterValue: value,
+        unit: `${currency} per kg`,
+        category: key.startsWith('cattle_') ? 'Cattle Sales' : 'Sheep Sales',
+      });
+    }
+    const cleared = Object.entries(edits).filter(([k, v]) => !DEFAULT_KEYS.has(k) && (v === CLEARED || v === '')).map(([k]) => k);
+    await Promise.all([
+      parametersApi.upsert(farmId, { parameters: payload }),
+      ...cleared.map((key) => parametersApi.delete(farmId, key).catch((err) => {
+        if (!(err instanceof ApiError && err.status === 404)) throw err; // was never saved
+      })),
+    ]);
     await mutateParams();
     setParamEdits((prev) => {
       // Keep any edits typed while this save was in flight
@@ -252,49 +312,16 @@ export default function FarmSetupPage() {
           />
         )}
 
-        {stepId === 'cattle' && (
-          <ProductionStep
-            title={t('species.cattle')}
-            description={t('cattle.description')}
-            sections={[
-              { title: t('cattle.sectionCalves'), fields: ['cattle_calving_rate_pct', 'cattle_calf_mortality_pct', 'cattle_calves_sold_pct', 'cattle_tolly_sale_weight_kg', 'cattle_tolly_price_per_kg'] },
-              { title: t('cattle.sectionCows'), fields: ['cattle_cow_mortality_pct', 'cattle_cow_cull_pct', 'cattle_cull_cow_weight_kg', 'cattle_cull_cow_price_per_kg', 'cattle_bull_price', 'cattle_bull_years'] },
-            ]}
+        {(stepId === 'cattle' || stepId === 'sheep') && (
+          <SpeciesStep
+            key={stepId}
+            kind={stepId}
             values={values}
             onChange={setValue}
             currency={currency}
-            calculated={productionPanel(t, currency, {
-              kind: 'cattle',
-              flow: calves,
-              breeders: count('cattle', 'cow'),
-              sires: count('cattle', 'bull'),
-              youngOnHand: count('cattle', 'tolly'),
-              weightKg: +values.cattle_tolly_sale_weight_kg || 0,
-              pricePerKg: +values.cattle_tolly_price_per_kg || 0,
-            })}
-          />
-        )}
-
-        {stepId === 'sheep' && (
-          <ProductionStep
-            title={t('species.sheep')}
-            description={t('sheep.description')}
-            sections={[
-              { title: t('sheep.sectionLambs'), fields: ['sheep_lambing_rate_pct', 'sheep_lamb_mortality_pct', 'sheep_lambs_sold_pct', 'sheep_lamb_sale_weight_kg', 'sheep_lamb_price_per_kg'] },
-              { title: t('sheep.sectionEwes'), fields: ['sheep_ewe_mortality_pct', 'sheep_ewe_cull_pct', 'sheep_cull_ewe_weight_kg', 'sheep_cull_ewe_price_per_kg', 'sheep_ram_price', 'sheep_ram_years'] },
-            ]}
-            values={values}
-            onChange={setValue}
-            currency={currency}
-            calculated={productionPanel(t, currency, {
-              kind: 'sheep',
-              flow: lambs,
-              breeders: count('sheep', 'ewe'),
-              sires: count('sheep', 'ram'),
-              youngOnHand: count('sheep', 'lamb'),
-              weightKg: +values.sheep_lamb_sale_weight_kg || 0,
-              pricePerKg: +values.sheep_lamb_price_per_kg || 0,
-            })}
+            preview={preview?.[stepId]}
+            busy={previewBusy}
+            failed={!!previewError && !preview}
           />
         )}
 
@@ -310,8 +337,7 @@ export default function FarmSetupPage() {
           <ReviewStep
             values={values}
             derived={derived}
-            calves={calves}
-            lambs={lambs}
+            preview={preview}
             headCount={headCount}
             herdCounts={herdCounts}
             species={species}
@@ -463,12 +489,12 @@ function Question({
   );
 }
 
-interface CalculatedItem { label: string; value: string; detail?: string }
+interface CalculatedItem { label: string; value: string; detail?: string; warning?: string }
 
-function CalculatedPanel({ items, note }: { items: CalculatedItem[]; note?: string }) {
+function CalculatedPanel({ items, note, sticky }: { items: CalculatedItem[]; note?: string; sticky?: boolean }) {
   const t = useT();
   return (
-    <div className="bg-amber-500/5 border border-amber-500/20 rounded-xl p-4 h-fit">
+    <div className={cn('bg-amber-500/5 border border-amber-500/20 rounded-xl p-4 h-fit', sticky && 'lg:sticky lg:top-4 lg:self-start')}>
       <p className="flex items-center gap-2 text-sm font-medium text-amber-400 mb-3">
         <Calculator className="w-4 h-4" /> {t('wizard.workedOut')}
       </p>
@@ -477,11 +503,37 @@ function CalculatedPanel({ items, note }: { items: CalculatedItem[]; note?: stri
           <div key={item.label}>
             <dt className="text-sm text-stone-300">{item.label}</dt>
             <dd className="text-white text-lg font-semibold">{item.value}</dd>
-            {item.detail && <dd className="text-sm text-stone-400">{item.detail}</dd>}
+            {item.detail && <dd className="text-sm text-stone-400 whitespace-pre-line">{item.detail}</dd>}
+            {item.warning && <dd className="text-sm text-amber-300 mt-1">{item.warning}</dd>}
           </div>
         ))}
       </dl>
       {note && <p className="text-sm text-stone-400 mt-3 pt-3 border-t border-amber-500/10">{note}</p>}
+    </div>
+  );
+}
+
+/** A row of buttons where exactly one is chosen */
+function Segmented<V extends string>({
+  label, options, value, onChange,
+}: { label: string; options: { value: V; label: string }[]; value: V; onChange: (v: V) => void }) {
+  return (
+    <div role="radiogroup" aria-label={label} className="inline-flex flex-wrap rounded-lg border border-stone-600 overflow-hidden">
+      {options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          role="radio"
+          aria-checked={value === o.value}
+          onClick={() => onChange(o.value)}
+          className={cn(
+            'px-3 py-2.5 text-sm font-medium transition-colors',
+            value === o.value ? 'bg-amber-500 text-ink' : 'text-stone-300 hover:bg-stone-800',
+          )}
+        >
+          {o.label}
+        </button>
+      ))}
     </div>
   );
 }
@@ -583,92 +635,293 @@ function HerdStep({
 
 // ── Steps: Cattle / Sheep ────────────────────────────────────────────────────
 
-function ProductionStep({
-  title, description, sections, values, onChange, currency, calculated,
+function SpeciesStep({
+  kind, values, onChange, currency, preview, busy, failed,
 }: {
-  title: string;
-  description: string;
-  sections: { title: string; fields: string[] }[];
+  kind: Species;
   values: Record<string, string>;
   onChange: (k: string, v: string) => void;
   currency: Currency;
-  calculated: CalculatedItem[];
+  preview: SpeciesPreview | undefined;
+  busy: boolean;
+  failed: boolean;
 }) {
+  const t = useT();
+  const cattle = kind === 'cattle';
+  const first = preview?.years[0];
+  const q = (key: string) => <Question key={key} paramKey={key} values={values} onChange={onChange} currency={currency} />;
+
+  // Head sold per class in the first year, for the "About n a year" on each card
+  const headFor = (cls: string) => first?.sales.find((x) => x.saleClass === cls)?.head ?? 0;
+
   return (
     <div>
-      <StepHeader title={title} description={description} />
-      <div className="grid grid-cols-1 lg:grid-cols-[1fr_280px] gap-6">
+      <StepHeader title={t(`species.${kind}`)} description={t(`${kind}.description` as MessageKey)} />
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-6">
         <div className="space-y-6">
-          {sections.map((section) => (
-            <section key={section.title}>
-              <h3 className="text-lg text-amber-300 font-semibold mb-1">{section.title}</h3>
-              {section.fields.map((key) => (
-                <Question key={key} paramKey={key} values={values} onChange={onChange} currency={currency} />
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t(cattle ? 'cattle.sectionCalves' : 'sheep.sectionLambs')}</h3>
+            {cattle
+              ? ['cattle_calving_rate_pct', 'cattle_calf_mortality_pct'].map(q)
+              : ['sheep_lambing_rate_pct', 'sheep_lamb_mortality_pct'].map(q)}
+          </section>
+
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t(cattle ? 'cattle.sectionCows' : 'sheep.sectionEwes')}</h3>
+            {cattle
+              ? ['cattle_cow_mortality_pct', 'cattle_cow_cull_pct', 'cattle_bull_price', 'cattle_bull_years'].map(q)
+              : ['sheep_ewe_mortality_pct', 'sheep_ewe_cull_pct', 'sheep_ram_price', 'sheep_ram_years'].map(q)}
+          </section>
+
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t(`${kind}.sectionHerd` as MessageKey)}</h3>
+            <HerdPlanQuestion kind={kind} values={values} onChange={onChange} />
+          </section>
+
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t(`${kind}.sectionSales` as MessageKey)}</h3>
+            {q(cattle ? 'cattle_calves_sold_pct' : 'sheep_lambs_sold_pct')}
+            {cattle && <OxAgeQuestion values={values} onChange={onChange} />}
+            <div className="space-y-3 mt-3">
+              {SALE_CLASSES.filter((c) => c.species === kind).map((c) => (
+                <SaleCard
+                  key={c.key}
+                  species={kind}
+                  saleClass={c.key}
+                  channels={c.channels}
+                  values={values}
+                  onChange={onChange}
+                  currency={currency}
+                  terms={preview?.sales.find((x) => x.saleClass === c.key)}
+                  head={headFor(c.key)}
+                />
               ))}
-            </section>
-          ))}
+            </div>
+          </section>
         </div>
-        <CalculatedPanel items={calculated} />
+        <CalculatedPanel sticky items={speciesPanel(t, currency, kind, preview, busy, failed, values[`${kind}_herd_plan`] ?? 'hold')} />
       </div>
     </div>
   );
 }
 
-/** The "Worked out for you" panel on the Cattle and Sheep steps */
-function productionPanel(
-  t: TFunction,
-  currency: Currency,
-  p: {
-    kind: Species; flow: HerdFlowResult; breeders: number; sires: number; youngOnHand: number;
-    weightKg: number; pricePerKg: number;
-  },
-): CalculatedItem[] {
+/** Grow, keep or shrink the breeding herd, and by how much a year */
+function HerdPlanQuestion({
+  kind, values, onChange,
+}: { kind: Species; values: Record<string, string>; onChange: (k: string, v: string) => void }) {
+  const t = useT();
+  const planKey = `${kind}_herd_plan`;
+  const pctKey = `${kind}_herd_change_pct`;
+  const plan = (values[planKey] ?? 'hold') as 'grow' | 'hold' | 'reduce';
+  return (
+    <div className="py-3">
+      <p className="text-base text-white font-medium">{t(`plan.${kind}.label` as MessageKey)}</p>
+      <p className="text-sm text-stone-400 mt-0.5 mb-3">{t(`plan.${kind}.hint` as MessageKey)}</p>
+      <div className="flex flex-wrap items-center gap-3">
+        <Segmented
+          label={t(`plan.${kind}.label` as MessageKey)}
+          value={plan}
+          onChange={(v) => onChange(planKey, v)}
+          options={(['grow', 'hold', 'reduce'] as const).map((v) => ({ value: v, label: t(`plan.${v}`) }))}
+        />
+        {plan !== 'hold' && (
+          <label className="flex items-center gap-2 text-sm text-stone-300">
+            {t('plan.by')}
+            <NumberInput id={pctKey} value={values[pctKey] ?? ''} onChange={(v) => onChange(pctKey, v)} className="w-20" />
+            {t('unit.pctYear')}
+          </label>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Sell oxen at about 1½ or 2½ years. Moves the ox weights along if they were still the defaults. */
+function OxAgeQuestion({ values, onChange }: { values: Record<string, string>; onChange: (k: string, v: string) => void }) {
+  const t = useT();
+  const years = values.cattle_ox_years === '2' ? 2 : 1;
+  function choose(next: 1 | 2) {
+    if (next === years) return;
+    onChange('cattle_ox_years', String(next));
+    for (const part of ['live', 'carcass'] as const) {
+      const key = `cattle_ox_${part}_kg`;
+      if (+values[key] === OX_WEIGHTS[years][part]) onChange(key, String(OX_WEIGHTS[next][part]));
+    }
+  }
+  return (
+    <div className="py-3 border-b border-stone-800">
+      <p className="text-base text-white font-medium">{t('ox.label')}</p>
+      <p className="text-sm text-stone-400 mt-0.5 mb-3">{t('ox.hint')}</p>
+      <Segmented
+        label={t('ox.label')}
+        value={String(years) as '1' | '2'}
+        onChange={(v) => choose(v === '2' ? 2 : 1)}
+        options={[{ value: '1', label: t('ox.age1') }, { value: '2', label: t('ox.age2') }]}
+      />
+    </div>
+  );
+}
+
+/** One class of animal sold: where, at what weight and at what price */
+function SaleCard({
+  species, saleClass, channels, values, onChange, currency, terms, head,
+}: {
+  species: Species;
+  saleClass: string;
+  channels: readonly SaleChannel[];
+  values: Record<string, string>;
+  onChange: (k: string, v: string) => void;
+  currency: Currency;
+  terms: SaleTerms | undefined;
+  head: number;
+}) {
+  const t = useT();
+  const { locale } = usePreferences();
   const money = (v: number, d = 0) => formatCurrency(v, currency, d);
-  const k = p.kind;
+  const prefix = `${species}_${saleClass}`;
+  const channel: SaleChannel = channels.includes(values[`${prefix}_channel`] as SaleChannel)
+    ? values[`${prefix}_channel`] as SaleChannel
+    : channels[channels.length - 1];
+  const live = channel === 'auction';
+  const kgKey = `${prefix}_${live ? 'live' : 'carcass'}_kg`;
+  const priceKey = `${prefix}_price_${channel}`;
+  // The server tells us the market price; until it has caught up with a channel switch, show nothing
+  const market = terms && terms.channel === channel ? terms.marketPricePerKg : null;
+  const ownPrice = values[priceKey];
+  const price = ownPrice ?? (market != null ? String(market) : '');
+  const perAnimal = (+values[kgKey] || 0) * (+price || 0);
+  const name = t(`sale.${species}.${saleClass}` as MessageKey);
+
+  return (
+    <div className="bg-stone-900 border border-stone-800 rounded-xl p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
+        <div>
+          <h4 className="text-base text-white font-semibold">{name}</h4>
+          <p className="text-sm text-stone-400">{t(`sale.${species}.${saleClass}.hint` as MessageKey)}</p>
+        </div>
+        {head > 0 && <span className="text-sm text-amber-300 font-medium">{t('sale.perYear', { n: qty(head) })}</span>}
+      </div>
+
+      {channels.length > 1 && (
+        <div className="flex flex-wrap items-center gap-3 mb-3">
+          <span className="text-sm text-stone-300">{t('sale.where')}</span>
+          <Segmented
+            label={`${name}: ${t('sale.where')}`}
+            value={channel}
+            onChange={(v) => onChange(`${prefix}_channel`, v)}
+            options={channels.map((c) => ({ value: c, label: t(`sale.${c}`) }))}
+          />
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label className="block">
+          <span className="block text-sm text-white font-medium">{t(live ? 'sale.liveKg' : 'sale.carcassKg')}</span>
+          <span className="block text-xs text-stone-400 mb-1">{t(live ? 'sale.liveKgHint' : 'sale.carcassKgHint')}</span>
+          <span className="flex items-center gap-2">
+            <NumberInput value={values[kgKey] ?? ''} onChange={(v) => onChange(kgKey, v)} className="w-28" />
+            <span className="text-sm text-stone-300">kg</span>
+          </span>
+        </label>
+        <label className="block">
+          <span className="block text-sm text-white font-medium">{t(live ? 'sale.pricePerKgLive' : 'sale.pricePerKgCarcass')}</span>
+          <span className="block text-xs text-stone-400 mb-1">
+            {ownPrice == null && terms?.asOf && market != null
+              ? (terms.grade
+                ? t('sale.marketGrade', { grade: terms.grade, date: formatDate(terms.asOf, locale) })
+                : t('sale.market', { date: formatDate(terms.asOf, locale) }))
+              : '\u00a0'}
+          </span>
+          <span className="flex items-center gap-2">
+            <span className="text-sm text-stone-300">{currencySymbol(currency)}</span>
+            <NumberInput
+              value={price}
+              placeholder="…"
+              onChange={(v) => onChange(priceKey, v === '' ? CLEARED : v)}
+              className={cn('w-28', ownPrice != null && 'border-amber-500/70')}
+            />
+            <span className="text-sm text-stone-300 whitespace-nowrap">{t('unit.perKg', { cur: '' }).trim()}</span>
+          </span>
+        </label>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 mt-3 text-sm">
+        {ownPrice != null ? (
+          <span className="text-stone-300">
+            {market != null && t('sale.ownPrice', { price: money(market, 2) })}{' '}
+            <button
+              type="button"
+              onClick={() => onChange(priceKey, CLEARED)}
+              className="text-amber-400 hover:text-amber-300 underline underline-offset-2"
+            >
+              {t('sale.useMarket')}
+            </button>
+          </span>
+        ) : <span />}
+        {perAnimal > 0 && <span className="text-white font-medium">{t('sale.perAnimal', { amount: money(perAnimal) })}</span>}
+      </div>
+    </div>
+  );
+}
+
+/** The "Worked out for you" panel on the Cattle and Sheep steps, from the server preview */
+function speciesPanel(
+  t: TFunction, currency: Currency, kind: Species, preview: SpeciesPreview | undefined, busy: boolean, failed: boolean,
+  plan: string,
+): CalculatedItem[] {
+  const money = (v: number) => formatCurrency(v, currency);
+  if (failed) return [{ label: t('wizard.workedOut'), value: '—', detail: t('flow.failed') }];
+  const first = preview?.years[0];
+  if (!first) return [{ label: t('forecast.working'), value: '…' }];
+  if (first.breeders === 0) {
+    return [{ label: t(`flow.${kind}.born` as MessageKey), value: '—', detail: t(`${kind}.noBreeders` as MessageKey) }];
+  }
+
+  const years = preview.years;
+  const lost = first.deaths + first.culled;
+  const dip = years.length > 1 && years[1].breeders < first.breeders && first.replacements < lost;
+  const bump = plan !== 'grow' && years.length > 1 && years[1].breeders > first.breeders && first.replacements > lost;
   const items: CalculatedItem[] = [
     {
-      label: t(`${k}.perYoung` as MessageKey),
-      value: money(p.flow.youngPrice, 2),
-      detail: t('calc.weightTimesPrice', { kg: formatNumber(p.weightKg), price: money(p.pricePerKg, 2) }),
+      label: t(`flow.${kind}.born` as MessageKey),
+      value: formatNumber(first.born),
+      detail: t(`flow.${kind}.bornDetail` as MessageKey, {
+        breeders: formatNumber(first.breeders),
+        kept: formatNumber(first.kept),
+        weaners: formatNumber(first.weanersMaleSold + first.weanersFemaleSold),
+        carried: formatNumber(first.carried),
+      }),
+    },
+    {
+      label: t(`flow.${kind}.lost` as MessageKey),
+      value: formatNumber(lost),
+      detail: t('flow.lostDetail', { deaths: formatNumber(first.deaths), culled: formatNumber(first.culled) }),
+    },
+    {
+      label: t(`flow.${kind}.trend` as MessageKey),
+      value: years.map((y) => formatNumber(y.breeders)).join(' → '),
+      warning: dip ? t(`flow.${kind}.dip` as MessageKey, { n: formatNumber(first.replacements) })
+        : bump ? t(`flow.${kind}.bump` as MessageKey, { n: formatNumber(first.replacements) })
+        : undefined,
     },
   ];
-
-  if (p.breeders === 0) {
-    items.push({ label: t(`${k}.youngPerYear` as MessageKey), value: '—', detail: t(`${k}.noBreeders` as MessageKey) });
-  } else {
-    items.push(
-      {
-        label: t(`${k}.youngPerYear` as MessageKey),
-        value: formatNumber(p.flow.sold),
-        detail: t(`${k}.youngDetail` as MessageKey, {
-          breeders: formatNumber(p.breeders), alive: formatNumber(p.flow.alive), kept: formatNumber(p.flow.kept),
-          sold: formatNumber(p.flow.sold), carried: formatNumber(p.flow.carried),
-        }),
-      },
-      {
-        label: t(`${k}.replaced` as MessageKey),
-        value: formatNumber(p.flow.deaths + p.flow.culled),
-        detail: t(`${k}.replacedDetail` as MessageKey, {
-          deaths: formatNumber(p.flow.deaths), culled: formatNumber(p.flow.culled), price: money(p.flow.cullPrice),
-        }),
-      },
-    );
-  }
-
-  if (p.sires > 0) {
+  if (first.sires > 0) {
     items.push({
-      label: t(`${k}.siresBought` as MessageKey),
-      value: formatNumber(p.flow.siresReplaced),
-      detail: t(`${k}.siresDetail` as MessageKey, { n: formatNumber(p.sires), price: money(p.flow.oldSirePrice) }),
+      label: t(`flow.${kind}.sires` as MessageKey),
+      value: qty(first.siresBought),
+      detail: t(`flow.${kind}.siresDetail` as MessageKey, { ratio: formatNumber(Math.round(first.breeders / first.sires)) }),
     });
   }
-
   items.push({
     label: t('calc.firstYearIncome'),
-    value: money(p.flow.firstYearIncome),
-    detail: t(`${k}.firstYearDetail` as MessageKey, {
-      onHand: formatNumber(p.youngOnHand), sold: formatNumber(p.flow.sold), culled: formatNumber(p.flow.culled),
-    }),
+    value: busy ? `${money(first.income)} …` : money(first.income),
+    detail: first.sales
+      .map((x) => t('flow.salesLine', {
+        n: qty(x.head),
+        name: t(`sale.${kind}.${x.saleClass}` as MessageKey).toLowerCase(),
+        amount: money(x.amount),
+      }))
+      .join('\n'),
   });
   return items;
 }
@@ -799,6 +1052,7 @@ function MoreCostsStep({
   const money = (v: number) => formatCurrency(v, currency);
   const aYear = (v: number) => t('costs.aYear', { amount: money(v) });
   const sellingPct = +values.selling_cost_pct || 0;
+  const commissionPct = +values.auction_commission_pct || 0;
   const costInflation = +values.cost_inflation_pct || 0;
   const priceInflation = +values.price_inflation_pct || 0;
   const in5Years = (v: number, pct: number) => v * Math.pow(1 + pct / 100, 5);
@@ -818,6 +1072,7 @@ function MoreCostsStep({
           </section>
           <section>
             <h3 className="text-lg text-amber-300 font-semibold mb-1">{t('more.sectionSelling')}</h3>
+            <Question paramKey="auction_commission_pct" values={values} onChange={onChange} currency={currency} />
             <Question paramKey="selling_cost_pct" values={values} onChange={onChange} currency={currency} />
             {showCattle && <Question paramKey="cattle_transport_per_head" values={values} onChange={onChange} currency={currency} />}
             {showSheep && <Question paramKey="sheep_transport_per_head" values={values} onChange={onChange} currency={currency} />}
@@ -835,8 +1090,8 @@ function MoreCostsStep({
             { label: t('costs.allCosts'), value: aYear(derived.totalAnnualCosts), detail: t('more.allCostsDetail') },
             {
               label: t('more.sellingExample', { amount: money(100000) }),
-              value: money(100000 * sellingPct / 100),
-              detail: t('more.sellingExampleDetail', { pct: formatNumber(sellingPct) }),
+              value: money(100000 * (commissionPct + sellingPct) / 100),
+              detail: t('more.sellingExampleDetail', { commission: formatNumber(commissionPct), pct: formatNumber(sellingPct) }),
             },
             {
               label: t('more.inflationExample'),
@@ -857,12 +1112,11 @@ function MoreCostsStep({
 // ── Step: Check & finish ─────────────────────────────────────────────────────
 
 function ReviewStep({
-  values, derived, calves, lambs, headCount, herdCounts, species, currency, onEdit,
+  values, derived, preview, headCount, herdCounts, species, currency, onEdit,
 }: {
   values: Record<string, string>;
   derived: DerivedValues;
-  calves: HerdFlowResult;
-  lambs: HerdFlowResult;
+  preview: ForecastPreview | undefined;
   headCount: number;
   herdCounts: Record<string, string>;
   species: Record<Species, boolean>;
@@ -883,6 +1137,45 @@ function ReviewStep({
       .map(([label, n]) => [label, formatNumber(n)] as [string, string]));
 
   type Row = [string, string, boolean?];
+
+  const planText = (s: Species) => {
+    const plan = values[`${s}_herd_plan`];
+    const pct = formatNumber(+values[`${s}_herd_change_pct`] || 0);
+    return plan === 'grow' ? t('review.planGrow', { pct }) : plan === 'reduce' ? t('review.planReduce', { pct }) : t('plan.hold');
+  };
+
+  const speciesRows = (s: Species): Row[] => {
+    const cattle = s === 'cattle';
+    const pct = (key: string) => [paramLabel(t, key), `${values[key]}%`] as Row;
+    const sales = preview?.[s];
+    const saleRows = SALE_CLASSES.filter((c) => c.species === s).map((c) => {
+      const terms = sales?.sales.find((x) => x.saleClass === c.key);
+      return [
+        t(`sale.${s}.${c.key}` as MessageKey),
+        terms
+          ? t('review.saleTerms', {
+              channel: t(`sale.${terms.channel}`),
+              kg: formatNumber(terms.kg),
+              basis: t(`sale.basis.${terms.basis}`),
+              price: money(terms.pricePerKg, 2),
+            })
+          : '…',
+      ] as Row;
+    });
+    const income = sales?.years[0]?.income;
+    return [
+      pct(cattle ? 'cattle_calving_rate_pct' : 'sheep_lambing_rate_pct'),
+      pct(cattle ? 'cattle_calf_mortality_pct' : 'sheep_lamb_mortality_pct'),
+      pct(cattle ? 'cattle_cow_mortality_pct' : 'sheep_ewe_mortality_pct'),
+      pct(cattle ? 'cattle_cow_cull_pct' : 'sheep_ewe_cull_pct'),
+      [t(`plan.${s}.label` as MessageKey), planText(s)],
+      [paramLabel(t, cattle ? 'cattle_bull_price' : 'sheep_ram_price'), money(+values[cattle ? 'cattle_bull_price' : 'sheep_ram_price'] || 0)],
+      [t(cattle ? 'review.calvesSold' : 'review.lambsSold'), `${values[cattle ? 'cattle_calves_sold_pct' : 'sheep_lambs_sold_pct']}%`],
+      ...(cattle ? [[t('ox.label'), t(values.cattle_ox_years === '2' ? 'ox.age2' : 'ox.age1')] as Row] : []),
+      ...saleRows,
+      [t('calc.firstYearIncome'), income != null ? money(income) : '…', true],
+    ];
+  };
   const sections: { title: string; step: StepId; rows: Row[] }[] = [
     {
       title: t('wizard.step.herd'), step: 'herd', rows: [
@@ -891,36 +1184,12 @@ function ReviewStep({
         [t('review.lsu'), formatNumber(Math.round(derived.lsu * 10) / 10)],
       ],
     },
-    ...(species.cattle || !species.sheep ? [{
-      title: t('species.cattle'), step: 'cattle' as StepId, rows: [
-        [paramLabel(t, 'cattle_calving_rate_pct'), `${values.cattle_calving_rate_pct}%`],
-        [paramLabel(t, 'cattle_calf_mortality_pct'), `${values.cattle_calf_mortality_pct}%`],
-        [t('review.calvesSold'), `${values.cattle_calves_sold_pct}%`],
-        [t('review.tollyWeight'), `${values.cattle_tolly_sale_weight_kg} kg`],
-        [t('review.pricePerKg'), money(+values.cattle_tolly_price_per_kg || 0, 2)],
-        [paramLabel(t, 'cattle_cow_mortality_pct'), `${values.cattle_cow_mortality_pct}%`],
-        [paramLabel(t, 'cattle_cow_cull_pct'), `${values.cattle_cow_cull_pct}%`],
-        [t('review.cullPrice'), money(calves.cullPrice)],
-        [paramLabel(t, 'cattle_bull_price'), money(+values.cattle_bull_price || 0)],
-        [t('cattle.perYoung'), money(calves.youngPrice, 2), true],
-      ] as Row[],
-    }] : []),
-    ...(species.sheep || !species.cattle ? [{
-      title: t('species.sheep'), step: 'sheep' as StepId, rows: [
-        [paramLabel(t, 'sheep_lambing_rate_pct'), `${values.sheep_lambing_rate_pct}%`],
-        [paramLabel(t, 'sheep_lamb_mortality_pct'), `${values.sheep_lamb_mortality_pct}%`],
-        [t('review.lambsSold'), `${values.sheep_lambs_sold_pct}%`],
-        [t('review.lambWeight'), `${values.sheep_lamb_sale_weight_kg} kg`],
-        [t('review.pricePerKg'), money(+values.sheep_lamb_price_per_kg || 0, 2)],
-        [paramLabel(t, 'sheep_ewe_mortality_pct'), `${values.sheep_ewe_mortality_pct}%`],
-        [paramLabel(t, 'sheep_ewe_cull_pct'), `${values.sheep_ewe_cull_pct}%`],
-        [t('review.cullPrice'), money(lambs.cullPrice)],
-        [paramLabel(t, 'sheep_ram_price'), money(+values.sheep_ram_price || 0)],
-        [t('sheep.perYoung'), money(lambs.youngPrice, 2), true],
-      ] as Row[],
-    }] : []),
+    ...(['cattle', 'sheep'] as Species[])
+      .filter((s) => species[s] || !(species.cattle || species.sheep))
+      .map((s) => ({ title: t(`species.${s}`), step: s as StepId, rows: speciesRows(s) })),
     {
       title: t('more.sectionSelling'), step: 'more', rows: [
+        [paramLabel(t, 'auction_commission_pct'), `${values.auction_commission_pct}%`],
         [paramLabel(t, 'selling_cost_pct'), `${values.selling_cost_pct}%`],
         ...(species.cattle || !species.sheep ? [[paramLabel(t, 'cattle_transport_per_head'), money(+values.cattle_transport_per_head || 0)] as Row] : []),
         ...(species.sheep || !species.cattle ? [[paramLabel(t, 'sheep_transport_per_head'), money(+values.sheep_transport_per_head || 0)] as Row] : []),

@@ -44,6 +44,7 @@ builder.Services.AddSingleton<IUserRepository>(_ => new UserRepository(connectio
 builder.Services.AddSingleton<IFarmRepository>(_ => new FarmRepository(connectionString));
 builder.Services.AddSingleton<IParameterRepository>(_ => new ParameterRepository(connectionString));
 builder.Services.AddSingleton<IForecastRepository>(_ => new ForecastRepository(connectionString));
+builder.Services.AddSingleton<IReferencePriceRepository>(_ => new ReferencePriceRepository(connectionString));
 
 // Email: real SMTP when an Smtp:Host is configured, otherwise emails are written
 // to the log (local development) so reset links can still be tested.

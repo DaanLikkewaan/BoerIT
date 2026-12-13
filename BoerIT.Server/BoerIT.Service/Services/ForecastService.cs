@@ -12,7 +12,8 @@ namespace BoerIT.Service.Services;
 public class ForecastService(
     IFarmRepository farmRepository,
     IParameterRepository parameterRepository,
-    IForecastRepository forecastRepository) : IForecastService
+    IForecastRepository forecastRepository,
+    IReferencePriceRepository referencePriceRepository) : IForecastService
 {
     public async Task<IEnumerable<Forecast>> GetForecastsAsync(Guid farmId, Guid userId)
     {
@@ -36,6 +37,7 @@ public class ForecastService(
         var parameters = (await parameterRepository.GetByFarmIdAsync(farmId)).ToList();
         var livestockGroups = (await parameterRepository.GetLivestockGroupsAsync(farmId)).ToList();
         var paramDict = parameters.ToDictionary(p => p.ParameterKey, p => p.ParameterValue);
+        var prices = await referencePriceRepository.GetLatestAsync();
         var baseYear = DateTime.UtcNow.Year;
 
         var forecast = new Forecast
@@ -51,11 +53,56 @@ public class ForecastService(
                 landHectares = farm.LandHectares,
                 parameters = paramDict,
                 herd = livestockGroups.Select(g => new { g.Species, g.Category, g.CurrentCount, g.AverageWeightKg }),
+                prices = prices.Select(r => new { r.Species, r.SaleClass, r.Channel, r.Basis, r.Grade, r.PricePerKg, r.Source, asOf = r.AsOf.ToString("yyyy-MM-dd") }),
             }),
-            Years = ForecastEngine.Run(baseYear, forecastYears, paramDict, livestockGroups, farm.LandHectares),
+            Years = ForecastEngine.Run(baseYear, forecastYears, paramDict, livestockGroups, farm.LandHectares, prices),
         };
 
         return await forecastRepository.CreateAsync(forecast);
+    }
+
+    public async Task<ForecastPreview> PreviewAsync(
+        Guid farmId, Guid userId, int years,
+        IReadOnlyDictionary<string, string?>? parameterOverrides,
+        IReadOnlyDictionary<string, int>? herdOverride)
+    {
+        await AssertOwnershipAsync(farmId, userId);
+
+        var farm = await farmRepository.GetByIdAsync(farmId)
+            ?? throw new KeyNotFoundException("Farm not found.");
+
+        // Saved values, with what the farmer has typed but not saved yet on top.
+        // A null value means "cleared", e.g. back to the market price.
+        var paramDict = (await parameterRepository.GetByFarmIdAsync(farmId))
+            .ToDictionary(p => p.ParameterKey, p => p.ParameterValue);
+        foreach (var (key, value) in parameterOverrides ?? new Dictionary<string, string?>())
+        {
+            if (value is null) paramDict.Remove(key);
+            else paramDict[key] = value;
+        }
+
+        var saved = (await parameterRepository.GetLivestockGroupsAsync(farmId)).ToList();
+        var groups = herdOverride is null
+            ? saved
+            : herdOverride
+                .Where(kv => kv.Value > 0 && kv.Key.Contains('_'))
+                .Select(kv =>
+                {
+                    var (species, category) = (kv.Key[..kv.Key.IndexOf('_')], kv.Key[(kv.Key.IndexOf('_') + 1)..]);
+                    return new LivestockGroup
+                    {
+                        Species = species,
+                        Category = category,
+                        CurrentCount = kv.Value,
+                        AverageWeightKg = saved.FirstOrDefault(g => g.Species == species && g.Category == category)?.AverageWeightKg,
+                    };
+                })
+                .ToList();
+
+        var prices = await referencePriceRepository.GetLatestAsync();
+        return new ForecastPreview(
+            ForecastEngine.Simulate(DateTime.UtcNow.Year, years, paramDict, groups, farm.LandHectares, prices),
+            ModelSettings.From(paramDict, prices));
     }
 
     public async Task<bool> DeleteForecastAsync(Guid forecastId, Guid farmId, Guid userId)
