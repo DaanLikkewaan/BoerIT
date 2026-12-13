@@ -115,3 +115,33 @@ html {
 ::-webkit-scrollbar-thumb:hover {
   @apply bg-stone-600;
 }
+
+/*
+ * Printing (the farm budget): always the light palette on white paper, A4.
+ * The sidebar, header and farm tabs carry print:hidden.
+ */
+@media print {
+  @page { size: A4; margin: 14mm; }
+  .dark {
+    color-scheme: light;
+    --c-stone-50: 12 10 9;
+    --c-stone-100: 28 25 23;
+    --c-stone-200: 41 37 36;
+    --c-stone-300: 68 64 60;
+    --c-stone-400: 87 83 78;
+    --c-stone-500: 120 113 108;
+    --c-stone-600: 168 162 158;
+    --c-stone-700: 214 211 209;
+    --c-stone-800: 231 229 228;
+    --c-stone-900: 255 255 255;
+    --c-stone-950: 255 255 255;
+    --c-white: 28 25 23;
+    --c-amber-300: 146 64 14;
+    --c-amber-400: 180 83 9;
+    --c-emerald-400: 4 120 87;
+    --c-red-200: 153 27 27;
+    --c-red-400: 220 38 38;
+  }
+  :root { --c-stone-950: 255 255 255; }
+  body { background: #fff; }
+}

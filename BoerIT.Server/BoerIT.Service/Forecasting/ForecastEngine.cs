@@ -39,6 +39,10 @@ namespace BoerIT.Service.Forecasting;
 ///
 /// The wizard shows the first years of this same model through the preview
 /// endpoint (POST /api/farms/{id}/forecasts/preview), so the two can't differ.
+///
+/// A <see cref="Scenario"/> runs the same model with a drought, a foot-and-mouth
+/// standstill, other prices or another way of selling calves, to compare with
+/// the normal forecast.
 /// </summary>
 public static class ForecastEngine
 {
@@ -74,8 +78,8 @@ public static class ForecastEngine
     private static readonly JsonSerializerOptions JsonWeb = new(JsonSerializerDefaults.Web);
 
     /// <summary>The forecast years only, as stored.</summary>
-    public static List<ForecastYear> Run(int baseYear, int years, FarmInputs inputs) =>
-        Simulate(baseYear, years, inputs).Select(y => y.Year).ToList();
+    public static List<ForecastYear> Run(int baseYear, int years, FarmInputs inputs, Scenario? scenario = null) =>
+        Simulate(baseYear, years, inputs, scenario).Select(y => y.Year).ToList();
 
     /// <summary>The grazing, and how many LSU it can carry, from the farm's size and settings.</summary>
     public static LandSummary Land(IReadOnlyDictionary<string, string> parameters, decimal landHectares)
@@ -86,9 +90,11 @@ public static class ForecastEngine
     }
 
     /// <summary>The forecast years with the herd flow and sales of each species, for the wizard preview.</summary>
-    public static List<EngineYear> Simulate(int baseYear, int years, FarmInputs inputs)
+    public static List<EngineYear> Simulate(int baseYear, int years, FarmInputs inputs, Scenario? scenario = null)
     {
+        scenario ??= Scenario.Normal;
         var (parameters, groups, landHectares, prices, loans) = inputs;
+        parameters = scenario.Apply(parameters);
         var settings = ModelSettings.From(parameters, prices);
         var land = Land(parameters, landHectares);
         var herd = groups.ToDictionary(g => $"{g.Species}_{g.Category}", g => g.CurrentCount);
@@ -115,24 +121,47 @@ public static class ForecastEngine
         var baseLsu = LsuOf(herd);
         var balance = settings.OpeningBalance;
         decimal carryIn = 0m, carryOut = 0m; // money from a December sale that only arrives in January
+        var held = new List<HeldSale>();      // animals a standstill kept from being sold before the year ended
         var result = new List<EngineYear>();
 
         for (int i = 0; i < years; i++)
         {
-            var priceFactor = Factor(settings.PriceInflationPct, i);
+            var drought = scenario.Drought is { } d && d.YearIndex == i ? d : null;
+            var priceFactor = Factor(settings.PriceInflationPct, i)
+                * (1 + scenario.PriceChangePct / 100m)
+                * (drought is null ? 1m : 1 - drought.PriceDropPct / 100m);
             var costFactor = Factor(settings.CostInflationPct, i);
             var ledger = new Ledger();
             var next = new Dictionary<string, int>(herd);
             var lsu = LsuOf(herd);
+            var rules = SaleRules.For(scenario.Standstill, i, settings.PaymentDelayMonths);
+            var heldNext = new List<HeldSale>();
 
             // ── Animals ──────────────────────────────────────────────────────
-            var cattle = SimulateSpecies(settings.Cattle, cattleRatio, cattleStart, i, herd, next, priceFactor, costFactor, settings.PaymentDelayMonths, ledger);
-            var sheep = SimulateSpecies(settings.Sheep, sheepRatio, sheepStart, i, herd, next, priceFactor, costFactor, settings.PaymentDelayMonths, ledger);
+            var cattle = SimulateSpecies(InDrought(settings.Cattle, drought), cattleRatio, cattleStart, i, herd, next, priceFactor, costFactor, rules, held, heldNext, ledger);
+            var sheep = SimulateSpecies(InDrought(settings.Sheep, drought), sheepRatio, sheepStart, i, herd, next, priceFactor, costFactor, rules, held, heldNext, ledger);
+            held = heldNext;
 
             // ── Herd costs, shared by LSU ────────────────────────────────────
-            ledger.Add(PerLsuCost("Feed", "feed", settings.Feed, baseLsu, lsu, costFactor), settings.Feed.When);
-            ledger.Add(PerLsuCost("Lick", "lick", settings.Lick, baseLsu, lsu, costFactor), settings.Lick.When);
+            var feed = ledger.Add(PerLsuCost("Feed", "feed", settings.Feed, baseLsu, lsu, costFactor), settings.Feed.When);
+            var lick = ledger.Add(PerLsuCost("Lick", "lick", settings.Lick, baseLsu, lsu, costFactor), settings.Lick.When);
             ledger.Add(PerLsuCost("Veterinary", "vet", settings.Vet, baseLsu, lsu, costFactor), settings.Vet.When);
+
+            // More feed and lick in a drought, and for animals kept on the farm in a standstill
+            var feeding = new[] { feed, lick }.OfType<ForecastLineItem>().ToList();
+            if (drought is { FeedIncreasePct: > 0 })
+            {
+                var extra = Round(feeding.Sum(l => l.Amount) * drought.FeedIncreasePct / 100m);
+                ledger.Add(Expense("Lick", null, new { k = "droughtFeed", pct = drought.FeedIncreasePct }, 1, extra, extra),
+                    Months.Mix(feeding.Select(l => (l.Amount, ledger.When[l]))));
+            }
+            if (scenario.Standstill is { FeedIncreasePct: > 0 } standstill && rules.Blocked.Length > 0)
+            {
+                var inStandstill = feeding.Sum(l => l.Amount * rules.Blocked.Sum(m => ledger.When[l][m - 1]));
+                var extra = Round(inStandstill * standstill.FeedIncreasePct / 100m);
+                ledger.Add(Expense("Lick", null, new { k = "standstillFeed", pct = standstill.FeedIncreasePct, mo = rules.Blocked.Length }, 1, extra, extra),
+                    Months.In(rules.Blocked));
+            }
 
             // ── Labour ───────────────────────────────────────────────────────
             var wage = Round(settings.WageMonthly * costFactor);
@@ -156,7 +185,7 @@ public static class ForecastEngine
             // ── Selling costs: commission on auction sales, levies on all sales ─
             var allSales = cattle.Sales.Concat(sheep.Sales).ToList();
             decimal[] PaidLike(IEnumerable<SaleLine> sales) =>
-                Months.Mix(sales.Select(x => (x.Amount, Months.Shift(Months.Sale(x.Month), settings.PaymentDelayMonths))));
+                Months.Mix(sales.Select(x => (x.Amount, Months.Shift(x.When, settings.PaymentDelayMonths))));
             var salesIncome = ledger.Lines.Where(l => l.Type == "income").Sum(l => l.Amount);
             var auctionSales = cattle.AuctionSales + sheep.AuctionSales;
             var commission = Round(auctionSales * settings.AuctionCommissionPct / 100m);
@@ -303,7 +332,9 @@ public static class ForecastEngine
         Dictionary<string, int> next,
         decimal priceFactor,
         decimal costFactor,
-        int paymentDelayMonths,
+        SaleRules rules,
+        IReadOnlyList<HeldSale> heldIn,
+        List<HeldSale> heldOut,
         Ledger ledger)
     {
         var breeders = herd.GetValueOrDefault(s.BreedersKey);
@@ -351,18 +382,45 @@ public static class ForecastEngine
         var salesCategory = s.Species == "cattle" ? "Cattle Sales" : "Sheep Sales";
         decimal liveKgSold = 0m;
 
-        void Sell(string saleClass, decimal head)
+        void Book(string saleClass, decimal head, int month, decimal[] when, bool afterStandstill)
         {
             if (head <= 0) return;
             var terms = s.Sales[saleClass];
-            var ppk = Round(terms.PricePerKg * priceFactor);
+            var ppk = Round(terms.PricePerKg * priceFactor * (afterStandstill ? 1 - rules.HeldPriceDropPct / 100m : 1m));
             var perHead = Round(terms.Kg * ppk);
             var line = Income(salesCategory, s.Species,
-                new { k = "sale", sp = s.Species, c = saleClass, ch = terms.Channel, b = terms.Basis, kg = terms.Kg, ppk, mo = terms.Month },
+                afterStandstill
+                    ? new { k = "sale", sp = s.Species, c = saleClass, ch = terms.Channel, b = terms.Basis, kg = terms.Kg, ppk, mo = month, held = rules.HeldPriceDropPct }
+                    : (object)new { k = "sale", sp = s.Species, c = saleClass, ch = terms.Channel, b = terms.Basis, kg = terms.Kg, ppk, mo = month },
                 head, perHead);
-            if (ledger.Add(line, Months.Shift(Months.Sale(terms.Month), paymentDelayMonths)) is null) return;
-            sales.Add(new SaleLine(saleClass, head, terms.Channel, terms.Basis, terms.Kg, ppk, perHead, line.Amount, terms.Month));
+            if (ledger.Add(line, Months.Shift(when, rules.PaymentDelayMonths)) is null) return;
+            sales.Add(new SaleLine(saleClass, head, terms.Channel, terms.Basis, terms.Kg, ppk, perHead, line.Amount, month, when));
             liveKgSold += head * terms.LiveKg;
+        }
+
+        // Animals a standstill stopped from being sold: those held back from last
+        // year and this year's go together when it ends (or into next year)
+        var afterStandstill = new Dictionary<string, decimal>();
+        foreach (var h in heldIn.Where(h => h.Species == s.Species))
+            afterStandstill[h.SaleClass] = afterStandstill.GetValueOrDefault(h.SaleClass) + h.Head;
+
+        void Sell(string saleClass, decimal head)
+        {
+            if (head <= 0) return;
+            var month = s.Sales[saleClass].Month;
+            var when = Months.Sale(month);
+            var stoppedShare = rules.Blocked.Sum(m => when[m - 1]);
+            if (stoppedShare > 0)
+            {
+                var stopped = Math.Round(head * stoppedShare, 2);
+                head -= stopped;
+                when = Months.Without(when, rules.Blocked);
+                if (rules.ReleaseMonth is not null)
+                    afterStandstill[saleClass] = afterStandstill.GetValueOrDefault(saleClass) + stopped;
+                else
+                    heldOut.Add(new HeldSale(s.Species, saleClass, stopped));
+            }
+            Book(saleClass, head, month, when, afterStandstill: false);
         }
 
         if (s.YoungMaleClass == s.YoungFemaleClass)
@@ -376,6 +434,10 @@ public static class ForecastEngine
         Sell(s.CullClass, culled);
         Sell(s.OldSireClass, siresSold);
 
+        var releaseMonth = rules.ReleaseMonth ?? 1;
+        foreach (var (saleClass, head) in afterStandstill)
+            Book(saleClass, head, releaseMonth, Months.At(releaseMonth), afterStandstill: true);
+
         // New sires bought, in the month the old ones are sold
         var newSirePrice = Round(s.SirePrice * costFactor);
         ledger.Add(
@@ -387,7 +449,7 @@ public static class ForecastEngine
         var transport = Round(s.TransportPerHead * costFactor);
         ledger.Add(
             Expense("Selling Costs", s.Species, new { k = "transport", sp = s.Species, per = transport }, headSold, transport, Round(headSold * transport)),
-            Months.Mix(sales.Select(x => (x.Head, Months.Sale(x.Month)))));
+            Months.Mix(sales.Select(x => (x.Head, x.When))));
 
         // The herd at the start of next year
         next[s.BreedersKey] = breedersNext;
@@ -403,6 +465,13 @@ public static class ForecastEngine
             sales, sales.Sum(x => x.Amount), sales.Where(x => x.Channel == "auction").Sum(x => x.Amount), headSold,
             Round(liveKgSold));
     }
+
+    /// <summary>A drought year: fewer young weaned and more breeding females sold</summary>
+    private static BreedingSettings InDrought(BreedingSettings s, Drought? drought) => drought is null ? s : s with
+    {
+        BirthRate = s.BirthRate * (1 - Math.Clamp(drought.WeaningDropPct, 0m, 100m) / 100m),
+        CullRate = Math.Min(1m - s.BreederMortality, s.CullRate + Math.Clamp(drought.ExtraCullPct, 0m, 100m) / 100m),
+    };
 
     // ── Line helpers ─────────────────────────────────────────────────────────
 
@@ -510,10 +579,11 @@ public record SpeciesYear(
     IReadOnlyList<SaleLine> Sales, decimal Income, decimal AuctionSales, decimal HeadSold,
     decimal LiveKgSold);
 
-/// <summary>One class of animal sold in a year. Month 0 means spread over the year.</summary>
+/// <summary>One class of animal sold in a year. Month 0 means spread over the year; When has the share sold in each month.</summary>
 public record SaleLine(
     string SaleClass, decimal Head, string Channel, string Basis,
-    decimal Kg, decimal PricePerKg, decimal PricePerHead, decimal Amount, int Month);
+    decimal Kg, decimal PricePerKg, decimal PricePerHead, decimal Amount, int Month,
+    [property: System.Text.Json.Serialization.JsonIgnore] decimal[] When);
 
 /// <summary>Interest and capital paid on one loan in one forecast year, and what is owed before and after.</summary>
 public record LoanYear(decimal Start, decimal Interest, decimal Capital, decimal End);
@@ -576,6 +646,17 @@ public static class Months
 
     /// <summary>A sale month: 1–12, or 0 for spread over the year</summary>
     public static decimal[] Sale(int month) => month is >= 1 and <= 12 ? At(month) : Even();
+
+    /// <summary>The same shares without the given months (1–12), scaled back up to the whole</summary>
+    public static decimal[] Without(decimal[] w, IReadOnlyCollection<int> months)
+    {
+        var r = (decimal[])w.Clone();
+        foreach (var m in months) r[Math.Clamp(m, 1, 12) - 1] = 0m;
+        var total = r.Sum();
+        if (total == 0) return r;
+        for (int i = 0; i < Slots; i++) r[i] /= total;
+        return r;
+    }
 
     /// <summary>The same shares, some months later (money paid after the sale)</summary>
     public static decimal[] Shift(decimal[] w, int by)
@@ -780,3 +861,86 @@ public record ModelSettings(
 
 /// <summary>An unsaved forecast run, with the settings and veld it used.</summary>
 public record ForecastPreview(IReadOnlyList<EngineYear> Years, ModelSettings Settings, LandSummary Land, IReadOnlyList<LoanYear[]> Loans);
+
+// ── Scenarios ────────────────────────────────────────────────────────────────
+
+/// <summary>
+/// "What if?": the normal forecast with something changed. Prices up or down
+/// every year; a drought in one year; a foot-and-mouth standstill; or another
+/// way of selling calves (all at weaning, or all raised as oxen).
+/// </summary>
+public record Scenario(
+    decimal PriceChangePct = 0m,
+    Drought? Drought = null,
+    Standstill? Standstill = null,
+    string? CattleSystem = null)
+{
+    public static readonly Scenario Normal = new();
+
+    /// <summary>The farm's settings with the scenario's way of selling calves</summary>
+    public IReadOnlyDictionary<string, string> Apply(IReadOnlyDictionary<string, string> parameters)
+    {
+        if (CattleSystem is not ("weaners" or "oxen")) return parameters;
+        var p = parameters.ToDictionary(kv => kv.Key, kv => kv.Value);
+        p["cattle_calves_sold_pct"] = CattleSystem == "weaners" ? "100" : "0";
+        return p;
+    }
+}
+
+/// <summary>
+/// A drought in one forecast year (0 = the first): fewer young weaned, more
+/// feed and lick, more breeding females sold and lower prices for all sales.
+/// </summary>
+public record Drought(
+    int YearIndex,
+    decimal WeaningDropPct = 30m,
+    decimal FeedIncreasePct = 100m,
+    decimal ExtraCullPct = 15m,
+    decimal PriceDropPct = 15m);
+
+/// <summary>
+/// A foot-and-mouth standstill: no animals sold for some months from a month
+/// in one forecast year (it can run into the next year). Animals that could not
+/// be sold go when it ends, at a lower price, and need more feed and lick meanwhile.
+/// </summary>
+public record Standstill(
+    int YearIndex,
+    int StartMonth = 9,
+    int Months = 6,
+    decimal PriceDropPct = 10m,
+    decimal FeedIncreasePct = 50m)
+{
+    private int Start => Math.Clamp(StartMonth, 1, 12);
+    private int End => Start + Math.Clamp(Months, 1, 12) - 1; // can be past December (13 = January next year)
+
+    /// <summary>The months (1–12) of a forecast year with no sales</summary>
+    public int[] Blocked(int yearIndex) =>
+        yearIndex == YearIndex ? Enumerable.Range(Start, Math.Min(End, 12) - Start + 1).ToArray()
+        : yearIndex == YearIndex + 1 && End > 12 ? Enumerable.Range(1, End - 12).ToArray()
+        : [];
+
+    /// <summary>The forecast year and month when sales start again</summary>
+    public (int YearIndex, int Month) Release => End < 12 ? (YearIndex, End + 1) : (YearIndex + 1, End - 11);
+}
+
+/// <summary>Animals the standstill kept from being sold, carried into the next year.</summary>
+public record HeldSale(string Species, string SaleClass, decimal Head);
+
+/// <summary>
+/// How sales work in one forecast year: months with no sales, the month held
+/// animals are sold (when that is in this year), their lower price, and how
+/// long after a sale the money comes in.
+/// </summary>
+public record SaleRules(int[] Blocked, int? ReleaseMonth, decimal HeldPriceDropPct, int PaymentDelayMonths)
+{
+    public static SaleRules For(Standstill? standstill, int yearIndex, int paymentDelayMonths)
+    {
+        if (standstill is null) return new([], null, 0m, paymentDelayMonths);
+        var release = standstill.Release;
+        return new(
+            standstill.Blocked(yearIndex),
+            release.YearIndex == yearIndex ? release.Month : null,
+            Math.Clamp(standstill.PriceDropPct, 0m, 100m),
+            paymentDelayMonths);
+    }
+}

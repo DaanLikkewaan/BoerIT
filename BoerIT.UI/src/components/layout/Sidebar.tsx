@@ -115,7 +115,7 @@ export function Sidebar() {
   return (
     <>
       {/* Desktop sidebar */}
-      <aside className="hidden lg:flex w-64 flex-shrink-0 bg-stone-900 border-r border-stone-800 flex-col h-screen sticky top-0 overflow-y-auto">
+      <aside className="hidden lg:flex print:!hidden w-64 flex-shrink-0 bg-stone-900 border-r border-stone-800 flex-col h-screen sticky top-0 overflow-y-auto">
         <div className="px-6 py-5 border-b border-stone-800">
           <Logo />
         </div>
@@ -123,7 +123,7 @@ export function Sidebar() {
       </aside>
 
       {/* Phone / tablet top bar */}
-      <header className="lg:hidden fixed top-0 inset-x-0 z-30 h-14 bg-stone-900 border-b border-stone-800 flex items-center justify-between px-4">
+      <header className="lg:hidden print:hidden fixed top-0 inset-x-0 z-30 h-14 bg-stone-900 border-b border-stone-800 flex items-center justify-between px-4">
         <Logo />
         <button
           onClick={() => setOpen(true)}
