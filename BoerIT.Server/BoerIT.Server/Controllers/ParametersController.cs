@@ -72,6 +72,34 @@ public class ParametersController(IParameterService parameterService) : Authenti
         return NoContent();
     }
 
+    // ── Loans ────────────────────────────────────────────────────────────────
+
+    [HttpGet("loans")]
+    public async Task<IActionResult> GetLoans(Guid farmId)
+    {
+        var loans = await parameterService.GetLoansAsync(farmId, CurrentUserId);
+        return Ok(loans.Select(ToDto));
+    }
+
+    /// <summary>Replaces all of the farm's loans with the list sent (an empty list removes them all).</summary>
+    [HttpPut("loans")]
+    public async Task<IActionResult> ReplaceLoans(Guid farmId, [FromBody] ReplaceLoansRequest request)
+    {
+        var saved = await parameterService.ReplaceLoansAsync(farmId, CurrentUserId, (request.Loans ?? []).Select(ToModel).ToList());
+        return Ok(saved.Select(ToDto));
+    }
+
+    internal static Loan ToModel(LoanDto l) => new()
+    {
+        Name = l.Name ?? string.Empty,
+        Balance = l.Balance,
+        InterestRatePct = l.InterestRatePct,
+        YearsLeft = l.YearsLeft,
+        PaymentMonth = l.PaymentMonth,
+    };
+
+    private static LoanDto ToDto(Loan l) => new(l.Name, l.Balance, l.InterestRatePct, l.YearsLeft, l.PaymentMonth);
+
     private static LivestockGroupResponse MapToResponse(LivestockGroup g) =>
         new(g.Id, g.FarmId, g.Species, g.Category, g.CurrentCount,
             g.TargetCount, g.AverageAgemonths, g.AverageWeightKg, g.CreatedAt, g.UpdatedAt);

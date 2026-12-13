@@ -32,6 +32,14 @@ public class ForecastYear
     public decimal? ProfitPerHa { get; set; }
     /// <summary>JSON map of animals per class at the start of the year, e.g. {"cattle_cow":120}</summary>
     public string? Herd { get; set; }
+    /// <summary>Large stock units the grazing can carry (grazing hectares ÷ hectares per LSU)</summary>
+    public decimal? CapacityLsu { get; set; }
+    /// <summary>Kg of live animal produced per hectare of grazing: sold, plus herd growth, less animals bought</summary>
+    public decimal? KgPerHa { get; set; }
+    /// <summary>Profit less loan capital repaid and the family's living costs</summary>
+    public decimal? CashLeft { get; set; }
+    /// <summary>JSON of the bank balance month by month: {"opening":0,"months":[{"in":0,"out":0,"balance":0}, …]}</summary>
+    public string? CashFlow { get; set; }
     public List<ForecastLineItem> LineItems { get; set; } = [];
 }
 
@@ -45,5 +53,6 @@ public class ForecastLineItem
     public decimal Quantity { get; set; }
     public decimal UnitPrice { get; set; }
     public decimal Amount { get; set; }
-    public string Type { get; set; } = string.Empty; // income | expense
+    /// <summary>income | expense | cash (money out that is not a cost: loan capital, family living costs)</summary>
+    public string Type { get; set; } = string.Empty;
 }

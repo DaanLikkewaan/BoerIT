@@ -27,3 +27,13 @@ public record LivestockGroupResponse(
     decimal? AverageWeightKg,
     DateTime CreatedAt,
     DateTime? UpdatedAt);
+
+/// <summary>One loan as the wizard sends and receives it. PaymentMonth 0 means every month.</summary>
+public record LoanDto(
+    string Name,
+    decimal Balance,
+    decimal InterestRatePct,
+    int YearsLeft,
+    int PaymentMonth);
+
+public record ReplaceLoansRequest(List<LoanDto> Loans);

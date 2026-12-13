@@ -28,7 +28,27 @@ export interface ForecastYear {
   profitPerHa?: number | null;
   /** Animals per class at the start of the year, e.g. { cattle_cow: 120 } */
   herd?: Record<string, number> | null;
+  /** LSU the grazing can carry (null on forecasts made before phase 3) */
+  capacityLsu?: number | null;
+  /** Kg of live animal produced per hectare of grazing */
+  kgPerHa?: number | null;
+  /** Profit less loan capital repaid and the family's living costs */
+  cashLeft?: number | null;
+  /** Bank balance at the start of the year and at the end of each month */
+  cashFlow?: CashFlow | null;
   lineItems: ForecastLineItem[];
+}
+
+export interface MonthCash {
+  in: number;
+  out: number;
+  balance: number;
+}
+
+export interface CashFlow {
+  opening: number;
+  /** January to December */
+  months: MonthCash[];
 }
 
 export interface ForecastLineItem {
@@ -39,7 +59,8 @@ export interface ForecastLineItem {
   quantity: number;
   unitPrice: number;
   amount: number;
-  type: 'income' | 'expense';
+  /** cash: money paid out that is not a cost of farming (loan capital, family living costs) */
+  type: 'income' | 'expense' | 'cash';
 }
 
 export interface GenerateForecastPayload {
@@ -61,6 +82,10 @@ export interface SaleTerms {
   grade: string | null;
   source: string | null;
   asOf: string | null;
+  /** Live weight, whatever the channel */
+  liveKg: number;
+  /** Month usually sold, 1–12; 0 = spread over the year */
+  month: number;
   pricePerHead: number;
 }
 
@@ -73,6 +98,7 @@ export interface SaleLine {
   pricePerKg: number;
   pricePerHead: number;
   amount: number;
+  month: number;
 }
 
 /** What happened to one species in a forecast year */
@@ -98,6 +124,7 @@ export interface SpeciesYear {
   income: number;
   auctionSales: number;
   headSold: number;
+  liveKgSold: number;
 }
 
 export interface SpeciesPreview {
@@ -105,8 +132,26 @@ export interface SpeciesPreview {
   sales: SaleTerms[];
 }
 
+/** The veld: hectares grazed, hectares one LSU needs, and how many LSU that carries */
+export interface LandSummary {
+  grazingHa: number;
+  haPerLsu: number;
+  capacityLsu: number | null;
+}
+
+/** What one loan costs in one forecast year */
+export interface LoanYear {
+  start: number;
+  interest: number;
+  capital: number;
+  end: number;
+}
+
 export interface ForecastPreview {
   years: ForecastYear[];
+  land: LandSummary;
+  /** Per loan, in the order sent: interest and capital paid each year */
+  loans: LoanYear[][];
   cattle: SpeciesPreview;
   sheep: SpeciesPreview;
 }
@@ -117,4 +162,15 @@ export interface PreviewPayload {
   parameters?: Record<string, string | null>;
   /** Herd counts keyed "species_category"; replaces the saved herd */
   herd?: Record<string, number>;
+  /** Replaces the saved loans */
+  loans?: Loan[];
+}
+
+/** A loan the farm is paying off. paymentMonth 0 = every month, 1–12 = once a year in that month */
+export interface Loan {
+  name: string;
+  balance: number;
+  interestRatePct: number;
+  yearsLeft: number;
+  paymentMonth: number;
 }

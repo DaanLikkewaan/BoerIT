@@ -6,7 +6,8 @@ namespace BoerIT.Service.Services;
 
 public class ParameterService(
     IFarmRepository farmRepository,
-    IParameterRepository parameterRepository) : IParameterService
+    IParameterRepository parameterRepository,
+    ILoanRepository loanRepository) : IParameterService
 {
     public async Task<IEnumerable<FarmParameter>> GetParametersAsync(Guid farmId, Guid userId)
     {
@@ -48,6 +49,28 @@ public class ParameterService(
             throw new KeyNotFoundException("Livestock group not found.");
 
         return await parameterRepository.DeleteLivestockGroupAsync(groupId);
+    }
+
+    public async Task<IReadOnlyList<Loan>> GetLoansAsync(Guid farmId, Guid userId)
+    {
+        await AssertOwnershipAsync(farmId, userId);
+        return await loanRepository.GetByFarmIdAsync(farmId);
+    }
+
+    public async Task<IReadOnlyList<Loan>> ReplaceLoansAsync(Guid farmId, Guid userId, IReadOnlyList<Loan> loans)
+    {
+        await AssertOwnershipAsync(farmId, userId);
+        if (loans.Count > 20) throw new ArgumentException("A farm can have at most 20 loans.");
+        foreach (var loan in loans)
+        {
+            loan.Name = loan.Name.Trim();
+            if (loan.Name.Length > 100) throw new ArgumentException("A loan name can be at most 100 characters.");
+            if (loan.Balance is < 0 or > 10_000_000_000m) throw new ArgumentException("A loan balance must be between 0 and 10 000 000 000.");
+            if (loan.InterestRatePct is < 0 or > 50) throw new ArgumentException("A loan interest rate must be between 0% and 50%.");
+            if (loan.YearsLeft is < 1 or > 50) throw new ArgumentException("A loan must have between 1 and 50 years left.");
+            if (loan.PaymentMonth is < 0 or > 12) throw new ArgumentException("A loan payment month must be between 0 (every month) and 12.");
+        }
+        return await loanRepository.ReplaceAsync(farmId, loans);
     }
 
     private async Task AssertOwnershipAsync(Guid farmId, Guid userId)
