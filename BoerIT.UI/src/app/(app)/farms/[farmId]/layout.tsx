@@ -19,7 +19,7 @@ import { useEffect } from 'react';
 import { useParams, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import useSWR from 'swr';
-import { ChevronRight, Settings, TrendingUp, LayoutGrid } from 'lucide-react';
+import { ChevronRight, Settings, TrendingUp, LayoutGrid, CloudRain } from 'lucide-react';
 import { farmsApi } from '@/lib/api/farms';
 import { useFarmStore } from '@/store/farmStore';
 import { PageLoader, ErrorMessage } from '@/components/ui/Feedback';
@@ -50,19 +50,20 @@ export default function FarmLayout({ children }: { children: React.ReactNode }) 
     { href: `/farms/${farmId}`,            label: t('farm.tab.overview'), icon: LayoutGrid },
     { href: `/farms/${farmId}/parameters`, label: t('farm.tab.setup'), icon: Settings },
     { href: `/farms/${farmId}/forecast`,   label: t('farm.tab.forecast'), icon: TrendingUp },
+    { href: `/farms/${farmId}/what-if`,    label: t('farm.tab.whatIf'), icon: CloudRain },
   ];
 
   return (
     <div>
       {/* Breadcrumb */}
-      <nav className="flex items-center gap-1.5 text-sm text-stone-400 mb-4">
+      <nav className="flex items-center gap-1.5 text-sm text-stone-400 mb-4 print:hidden">
         <Link href="/farms" className="hover:text-white underline-offset-2 hover:underline transition-colors">{t('nav.farms')}</Link>
         <ChevronRight className="w-3 h-3" />
         <span className="text-stone-300">{farm.name}</span>
       </nav>
 
       {/* Farm name + sub-tabs */}
-      <div className="mb-8">
+      <div className="mb-8 print:hidden">
         <h1 className="text-2xl font-semibold text-white mb-4">{farm.name}</h1>
         <div className="flex gap-1 border-b border-stone-800 -mb-px overflow-x-auto">
           {tabs.map(({ href, label, icon: Icon }) => {

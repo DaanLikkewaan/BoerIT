@@ -112,6 +112,24 @@ public class ForecastService(
             loans.Select(l => ForecastEngine.LoanSchedule(l, years)).ToList());
     }
 
+    public async Task<(int BaseYear, IReadOnlyList<List<EngineYear>> Results)> CompareAsync(
+        Guid farmId, Guid userId, int years, IReadOnlyList<Scenario> scenarios)
+    {
+        await AssertOwnershipAsync(farmId, userId);
+
+        var farm = await farmRepository.GetByIdAsync(farmId)
+            ?? throw new KeyNotFoundException("Farm not found.");
+        var paramDict = (await parameterRepository.GetByFarmIdAsync(farmId))
+            .ToDictionary(p => p.ParameterKey, p => p.ParameterValue);
+        var groups = (await parameterRepository.GetLivestockGroupsAsync(farmId)).ToList();
+        var prices = await referencePriceRepository.GetLatestAsync();
+        var loans = await loanRepository.GetByFarmIdAsync(farmId);
+        var inputs = new FarmInputs(paramDict, groups, farm.LandHectares, prices, loans);
+        var baseYear = DateTime.UtcNow.Year;
+
+        return (baseYear, scenarios.Select(s => ForecastEngine.Simulate(baseYear, years, inputs, s)).ToList());
+    }
+
     public async Task<bool> DeleteForecastAsync(Guid forecastId, Guid farmId, Guid userId)
     {
         await AssertOwnershipAsync(farmId, userId);

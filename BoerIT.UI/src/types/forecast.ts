@@ -174,3 +174,55 @@ export interface Loan {
   yearsLeft: number;
   paymentMonth: number;
 }
+
+// ── "What if?" scenarios ────────────────────────────────────────────────────
+
+/** A drought in one calendar year; percentages are left at the server's defaults when not sent */
+export interface DroughtSettings {
+  year: number;
+  weaningDropPct: number;
+  feedIncreasePct: number;
+  extraCullPct: number;
+  priceDropPct: number;
+}
+
+/** A foot-and-mouth standstill: no sales for some months from a month in a calendar year */
+export interface StandstillSettings {
+  year: number;
+  startMonth: number;
+  months: number;
+  priceDropPct: number;
+  feedIncreasePct: number;
+}
+
+export interface ScenarioRequest {
+  key: string;
+  priceChangePct?: number;
+  drought?: DroughtSettings;
+  standstill?: StandstillSettings;
+  cattleSystem?: 'weaners' | 'oxen';
+}
+
+export interface ComparePayload {
+  years: number;
+  scenarios: ScenarioRequest[];
+}
+
+/** One year of a scenario in short. Months are 1–12. */
+export interface ScenarioYear {
+  year: number;
+  income: number;
+  expenses: number;
+  profit: number;
+  cashLeft: number | null;
+  lsu: number | null;
+  closingBalance: number | null;
+  lowestBalance: number | null;
+  lowestMonth: number | null;
+  headSold: number;
+}
+
+export interface CompareResult {
+  baseYear: number;
+  scenarios: { key: string; years: ScenarioYear[] }[];
+}

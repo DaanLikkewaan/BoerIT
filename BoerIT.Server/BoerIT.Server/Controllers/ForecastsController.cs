@@ -56,6 +56,71 @@ public class ForecastsController(IForecastService forecastService) : Authenticat
         });
     }
 
+    /// <summary>
+    /// "What if?": runs the saved setup once per scenario (drought, foot-and-mouth
+    /// standstill, other prices, another way of selling calves) without storing
+    /// anything, and returns each year in short to put side by side.
+    /// </summary>
+    [HttpPost("compare")]
+    public async Task<IActionResult> Compare(Guid farmId, [FromBody] CompareForecastRequest request)
+    {
+        var years = Math.Clamp(request.Years ?? 5, 1, 20);
+        if (request.Scenarios is not { Count: > 0 and <= 10 })
+            return BadRequest(new { error = "Send between 1 and 10 scenarios." });
+
+        var baseYear = DateTime.UtcNow.Year;
+        var scenarios = new List<Scenario>();
+        foreach (var s in request.Scenarios)
+        {
+            if (ToScenario(s, baseYear, years) is not { } scenario)
+                return BadRequest(new { error = $"Scenario '{s.Key}' has a value out of range." });
+            scenarios.Add(scenario);
+        }
+
+        var (startYear, results) = await forecastService.CompareAsync(farmId, CurrentUserId, years, scenarios);
+        return Ok(new CompareForecastResponse(startYear, request.Scenarios.Zip(results, (s, r) =>
+            new ScenarioResultResponse(s.Key, r.Select(y =>
+            {
+                var flow = ForecastEngine.ReadCashFlow(y.Year.CashFlow);
+                var lowest = flow?.Months.Select((m, i) => (m.Balance, Month: i + 1)).MinBy(x => x.Balance);
+                return new ScenarioYearResponse(
+                    y.Year.Year, y.Year.TotalIncome, y.Year.TotalExpenses, y.Year.NetProfit, y.Year.CashLeft, y.Year.Lsu,
+                    flow?.Months.LastOrDefault()?.Balance, lowest?.Balance, lowest?.Month,
+                    y.Cattle.HeadSold + y.Sheep.HeadSold);
+            }).ToList())).ToList()));
+    }
+
+    /// <summary>The engine's scenario, or null when a value is out of range</summary>
+    private static Scenario? ToScenario(ScenarioDto s, int baseYear, int years)
+    {
+        static bool Pct(decimal? v, decimal min, decimal max) => v is null || (v >= min && v <= max);
+
+        if (string.IsNullOrWhiteSpace(s.Key) || s.Key.Length > 40) return null;
+        if (!Pct(s.PriceChangePct, -90m, 200m)) return null;
+        if (s.CattleSystem is not (null or "weaners" or "oxen")) return null;
+
+        Drought? drought = null;
+        if (s.Drought is { } d)
+        {
+            if (d.Year < baseYear || d.Year >= baseYear + years) return null;
+            if (!Pct(d.WeaningDropPct, 0m, 100m) || !Pct(d.FeedIncreasePct, 0m, 500m) ||
+                !Pct(d.ExtraCullPct, 0m, 100m) || !Pct(d.PriceDropPct, 0m, 90m)) return null;
+            drought = new Drought(d.Year - baseYear,
+                d.WeaningDropPct ?? 30m, d.FeedIncreasePct ?? 100m, d.ExtraCullPct ?? 15m, d.PriceDropPct ?? 15m);
+        }
+
+        Standstill? standstill = null;
+        if (s.Standstill is { } f)
+        {
+            if (f.Year < baseYear || f.Year >= baseYear + years) return null;
+            if (f.StartMonth is < 1 or > 12 || f.Months is < 1 or > 12) return null;
+            if (!Pct(f.PriceDropPct, 0m, 90m) || !Pct(f.FeedIncreasePct, 0m, 500m)) return null;
+            standstill = new Standstill(f.Year - baseYear, f.StartMonth, f.Months, f.PriceDropPct ?? 10m, f.FeedIncreasePct ?? 50m);
+        }
+
+        return new Scenario(s.PriceChangePct ?? 0m, drought, standstill, s.CattleSystem);
+    }
+
     [HttpDelete("{forecastId:guid}")]
     public async Task<IActionResult> DeleteForecast(Guid farmId, Guid forecastId)
     {
