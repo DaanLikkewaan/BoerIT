@@ -9,6 +9,7 @@
  *  - The herd step lists every animal type with its own "How many?" box —
  *    no dropdowns or re-used forms.
  *  - The Cattle / Sheep steps only appear for the animals the farm keeps.
+ *  - Loans are kept as a list and saved as a whole, also automatically.
  *  - Calculated values are shown live beside the inputs. Cost totals are
  *    added up here; the herd flow and sales come from the server's forecast
  *    engine (POST /forecasts/preview), so they match the forecast exactly.
@@ -18,34 +19,36 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import useSWR from 'swr';
 import { toast } from 'sonner';
-import { Loader2, Check, ArrowLeft, ArrowRight, Calculator, CloudCheck, Info } from 'lucide-react';
+import { Loader2, Check, ArrowLeft, ArrowRight, Calculator, CloudCheck, Info, Plus, Trash2 } from 'lucide-react';
 
 import { parametersApi } from '@/lib/api/parameters';
 import { forecastsApi } from '@/lib/api/forecasts';
 import {
   DEFAULT_PARAMETERS, PARAMETER_DEFS, CATTLE_CATEGORIES, SHEEP_CATEGORIES, YEARLY_COST_KEYS, LABOUR_ON_COST_PCT,
-  SALE_CLASSES, OX_WEIGHTS, type SaleChannel,
+  SALE_CLASSES, SALE_MONTHS, OX_WEIGHTS, DEFAULT_WEIGHTS_KG, KG_PER_LSU, optionalParameter, type SaleChannel,
 } from '@/constants/livestock';
 import { usePreferences, useT, type TFunction } from '@/components/PreferencesProvider';
 import type { MessageKey } from '@/lib/i18n';
 import { ApiError } from '@/lib/api/client';
 import { PageLoader } from '@/components/ui/Feedback';
 import { NumberInput } from '@/components/ui/NumberInput';
-import { useFarmCurrency } from '@/store/farmStore';
+import { useFarmCurrency, useFarmStore } from '@/store/farmStore';
 import { deriveValues, herdLsu, type DerivedValues, type PeriodCostResult } from '@/lib/calculations';
 import { cn, currencySymbol, formatCurrency, formatDate, formatNumber } from '@/lib/utils';
 import type { Currency } from '@/types/farm';
-import type { ForecastPreview, SaleTerms, SpeciesPreview } from '@/types/forecast';
+import type { ForecastPreview, Loan, SaleTerms, SpeciesPreview } from '@/types/forecast';
 import type { FarmParameter, LivestockCategory, LivestockGroup } from '@/types/parameters';
 
 type Species = 'cattle' | 'sheep';
-type StepId = 'herd' | 'cattle' | 'sheep' | 'costs' | 'more' | 'review';
+type StepId = 'herd' | 'land' | 'cattle' | 'sheep' | 'costs' | 'more' | 'money' | 'review';
 
 const stepLabel = (t: TFunction, id: StepId) => t(`wizard.step.${id}` as MessageKey);
 const paramLabel = (t: TFunction, key: string) => t(`param.${key}.label` as MessageKey);
 const paramHint = (t: TFunction, key: string) => t(`param.${key}.hint` as MessageKey);
 const categoryLabel = (t: TFunction, category: string) => t(`cat.${category}` as MessageKey);
 const speciesLabel = (t: TFunction, species: Species) => t(`species.${species}`);
+/** January … December; 0 is "spread over the year" */
+const monthName = (t: TFunction, month: number) => t(`month.${month}` as MessageKey);
 
 const SPECIES_CATEGORIES = { cattle: CATTLE_CATEGORIES, sheep: SHEEP_CATEGORIES } as const;
 const herdKey = (species: Species, category: string) => `${species}_${category}`;
@@ -60,6 +63,30 @@ const PREVIEW_DELAY_MS = 400;
 const CLEARED = '\u0000cleared';
 
 const DEFAULT_KEYS = new Set<string>(DEFAULT_PARAMETERS.map((d) => d.parameterKey));
+
+/** A loan as typed: the boxes hold text until it is saved */
+interface LoanDraft { key: string; name: string; balance: string; interestRatePct: string; yearsLeft: string; paymentMonth: number }
+
+let loanKeySeq = 0;
+const newLoanKey = () => `loan-${++loanKeySeq}`;
+
+const toDraft = (l: Loan): LoanDraft => ({
+  key: newLoanKey(),
+  name: l.name,
+  balance: String(l.balance),
+  interestRatePct: String(l.interestRatePct),
+  yearsLeft: String(l.yearsLeft),
+  paymentMonth: l.paymentMonth,
+});
+
+/** A loan as saved, kept within the limits the server accepts */
+const toLoan = (d: LoanDraft): Loan => ({
+  name: d.name.trim().slice(0, 100),
+  balance: Math.min(Math.max(+d.balance || 0, 0), 10_000_000_000),
+  interestRatePct: Math.min(Math.max(+d.interestRatePct || 0, 0), 50),
+  yearsLeft: Math.min(Math.max(Math.round(+d.yearsLeft || 1), 1), 50),
+  paymentMonth: d.paymentMonth,
+});
 
 /** Whole numbers as they are, fractions (bulls bought over their working life) to 2 decimals */
 const qty = (n: number) => (Number.isInteger(n) ? formatNumber(n) : n.toLocaleString('en-ZA', { maximumFractionDigits: 2 }));
@@ -84,6 +111,9 @@ export default function FarmSetupPage() {
     useSWR<FarmParameter[]>(`params-${farmId}`, () => parametersApi.list(farmId));
   const { data: livestock = [], isLoading: livestockLoading, mutate: mutateLivestock } =
     useSWR<LivestockGroup[]>(`livestock-${farmId}`, () => parametersApi.listLivestock(farmId));
+  const { data: savedLoans, isLoading: loansLoading } =
+    useSWR<Loan[]>(`loans-${farmId}`, () => parametersApi.listLoans(farmId));
+  const landHectares = useFarmStore((s) => s.activeFarm?.landHectares ?? 0);
 
   // ── Local state ────────────────────────────────────────────────────────────
   const [stepId, setStepId] = useState<StepId>('herd');
@@ -91,6 +121,10 @@ export default function FarmSetupPage() {
   const [herdCounts, setHerdCounts] = useState<Record<string, string>>({});
   const [species, setSpecies] = useState<Record<Species, boolean>>({ cattle: false, sheep: false });
   const [herdDirty, setHerdDirty] = useState(false);
+  const [loans, setLoans] = useState<LoanDraft[]>([]);
+  const [loansDirty, setLoansDirty] = useState(false);
+  const loansReady = useRef(false);
+  const loansVersion = useRef(0);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [finishing, setFinishing] = useState(false);
   const initialised = useRef(false);
@@ -111,6 +145,13 @@ export default function FarmSetupPage() {
       sheep: livestock.some((g) => g.species === 'sheep'),
     });
   }, [livestock, livestockLoading]);
+
+  // Seed the loans once from the saved ones
+  useEffect(() => {
+    if (loansReady.current || !savedLoans) return;
+    loansReady.current = true;
+    setLoans(savedLoans.map(toDraft));
+  }, [savedLoans]);
 
   const values = useMemo(() => {
     const merged: Record<string, string> = {};
@@ -139,9 +180,11 @@ export default function FarmSetupPage() {
     parameters: Object.fromEntries(Object.entries(paramEdits).map(([k, v]) => [k, v === CLEARED ? null : v])),
     herd: Object.fromEntries((['cattle', 'sheep'] as Species[]).flatMap((s) =>
       SPECIES_CATEGORIES[s].map((c) => [herdKey(s, c.value), species[s] ? parseInt(herdCounts[herdKey(s, c.value)] || '0', 10) : 0]))),
-  }), [paramEdits, herdCounts, species]);
+    // Until the saved loans have loaded, the server uses them itself
+    loans: loansReady.current ? loans.map(toLoan) : undefined,
+  }), [paramEdits, herdCounts, species, loans]);
   const debouncedRequest = useDebounced(previewRequest, PREVIEW_DELAY_MS);
-  const wantsPreview = stepId === 'cattle' || stepId === 'sheep' || stepId === 'review';
+  const wantsPreview = stepId !== 'herd' && stepId !== 'costs' && stepId !== 'more';
   const { data: preview, error: previewError, isValidating: previewLoading } = useSWR<ForecastPreview>(
     wantsPreview && !livestockLoading && initialised.current ? ['preview', farmId, debouncedRequest] : null,
     () => forecastsApi.preview(farmId, JSON.parse(debouncedRequest)),
@@ -152,10 +195,12 @@ export default function FarmSetupPage() {
   // Only show the steps that apply to this farm
   const steps: StepId[] = [
     'herd',
+    'land',
     ...(species.cattle || !species.sheep ? (['cattle'] as const) : []),
     ...(species.sheep || !species.cattle ? (['sheep'] as const) : []),
     'costs',
     'more',
+    'money',
     'review',
   ];
   const stepIndex = Math.max(0, steps.indexOf(stepId));
@@ -169,15 +214,11 @@ export default function FarmSetupPage() {
       unit: def.unit.replace('{cur}', currency),
       category: def.category,
     }));
-    // Settings only stored when the farmer enters them: their own sale prices
+    // Settings only stored when the farmer enters them: their own sale prices, the grazing hectares
     const optional = Object.entries(edits).filter(([k, v]) => !DEFAULT_KEYS.has(k) && v !== CLEARED && v !== '');
     for (const [key, value] of optional) {
-      payload.push({
-        parameterKey: key,
-        parameterValue: value,
-        unit: `${currency} per kg`,
-        category: key.startsWith('cattle_') ? 'Cattle Sales' : 'Sheep Sales',
-      });
+      const def = optionalParameter(key);
+      payload.push({ parameterKey: key, parameterValue: value, unit: def.unit.replace('{cur}', currency), category: def.category });
     }
     const cleared = Object.entries(edits).filter(([k, v]) => !DEFAULT_KEYS.has(k) && (v === CLEARED || v === '')).map(([k]) => k);
     await Promise.all([
@@ -221,17 +262,23 @@ export default function FarmSetupPage() {
     if (herdVersion.current === version) setHerdDirty(false);
   }, [farmId, herdCounts, livestock, species, mutateLivestock]);
 
+  const saveLoans = useCallback(async () => {
+    const version = loansVersion.current;
+    await parametersApi.replaceLoans(farmId, loans.map(toLoan));
+    if (loansVersion.current === version) setLoansDirty(false);
+  }, [farmId, loans]);
+
   // Always read the newest state, even from a save that waited for an earlier one
-  const latest = useRef({ saveParams, saveHerd, paramEdits, herdDirty, saveFailedText: '' });
-  latest.current = { saveParams, saveHerd, paramEdits, herdDirty, saveFailedText: t('wizard.saveFailed') };
+  const latest = useRef({ saveParams, saveHerd, saveLoans, paramEdits, herdDirty, loansDirty, saveFailedText: '' });
+  latest.current = { saveParams, saveHerd, saveLoans, paramEdits, herdDirty, loansDirty, saveFailedText: t('wizard.saveFailed') };
 
   const saveAll = useCallback(async (): Promise<boolean> => {
     if (inFlight.current) await inFlight.current;
     const run = (async () => {
-      const { saveParams: sp, saveHerd: sh, paramEdits: edits, herdDirty: dirty } = latest.current;
+      const { saveParams: sp, saveHerd: sh, saveLoans: sl, paramEdits: edits, herdDirty: dirty, loansDirty: loansChanged } = latest.current;
       setSaveState('saving');
       try {
-        await Promise.all([sp(edits), dirty ? sh() : Promise.resolve()]);
+        await Promise.all([sp(edits), dirty ? sh() : Promise.resolve(), loansChanged ? sl() : Promise.resolve()]);
         setSaveState('saved');
         return true;
       } catch {
@@ -249,13 +296,13 @@ export default function FarmSetupPage() {
   }, []);
 
   // Autosave shortly after the user stops typing
-  const hasUnsaved = Object.keys(paramEdits).length > 0 || herdDirty;
+  const hasUnsaved = Object.keys(paramEdits).length > 0 || herdDirty || loansDirty;
   useEffect(() => {
     if (!hasUnsaved) return;
     const timer = setTimeout(saveAll, AUTOSAVE_DELAY_MS);
     return () => clearTimeout(timer);
     // saveState is a dependency so that edits made during a save get their own save afterwards
-  }, [hasUnsaved, paramEdits, herdCounts, species, saveState, saveAll]);
+  }, [hasUnsaved, paramEdits, herdCounts, species, loans, saveState, saveAll]);
 
   // Warn before closing the tab with unsaved changes
   useEffect(() => {
@@ -272,6 +319,11 @@ export default function FarmSetupPage() {
     setHerdCounts((prev) => ({ ...prev, [key]: value }));
     herdVersion.current++;
     setHerdDirty(true);
+  }
+  function changeLoans(next: LoanDraft[]) {
+    setLoans(next);
+    loansVersion.current++;
+    setLoansDirty(true);
   }
   function toggleSpecies(s: Species) {
     setSpecies((prev) => ({ ...prev, [s]: !prev[s] }));
@@ -291,7 +343,7 @@ export default function FarmSetupPage() {
     router.push(`/farms/${farmId}/forecast?new=1`);
   }
 
-  if (paramsLoading || livestockLoading) return <PageLoader />;
+  if (paramsLoading || livestockLoading || loansLoading) return <PageLoader />;
 
   const isLast = stepIndex === steps.length - 1;
   const nextStep = steps[stepIndex + 1];
@@ -309,6 +361,20 @@ export default function FarmSetupPage() {
             counts={herdCounts}
             onCount={setCount}
             headCount={headCount}
+          />
+        )}
+
+        {stepId === 'land' && (
+          <LandStep
+            values={values}
+            onChange={setValue}
+            currency={currency}
+            landHectares={landHectares}
+            preview={preview}
+            busy={previewBusy}
+            failed={!!previewError && !preview}
+            herdCounts={herdCounts}
+            species={species}
           />
         )}
 
@@ -333,6 +399,19 @@ export default function FarmSetupPage() {
           <MoreCostsStep values={values} onChange={setValue} derived={derived} species={species} currency={currency} />
         )}
 
+        {stepId === 'money' && (
+          <MoneyStep
+            values={values}
+            onChange={setValue}
+            currency={currency}
+            loans={loans}
+            onLoansChange={changeLoans}
+            preview={preview}
+            busy={previewBusy}
+            failed={!!previewError && !preview}
+          />
+        )}
+
         {stepId === 'review' && (
           <ReviewStep
             values={values}
@@ -342,6 +421,8 @@ export default function FarmSetupPage() {
             herdCounts={herdCounts}
             species={species}
             currency={currency}
+            loans={loans.map(toLoan)}
+            landHectares={landHectares}
             onEdit={goTo}
           />
         )}
@@ -451,7 +532,9 @@ function unitLabel(t: TFunction, key: string, currency: Currency) {
     case 'workers': return t('unit.workers');
     case 'years': return t('unit.years');
     case '% a year': return t('unit.pctYear');
-    default: return unit;
+    case 'ha per LSU': return t('unit.haPerLsu');
+    case 'ha': return t('unit.ha');
+    default: return key === 'grazing_ha' ? t('unit.ha') : unit;
   }
 }
 
@@ -535,6 +618,24 @@ function Segmented<V extends string>({
         </button>
       ))}
     </div>
+  );
+}
+
+/** A month picker; with `withSpread`, 0 means "spread over the year" */
+function MonthSelect({
+  value, onChange, withSpread, id,
+}: { value: number; onChange: (m: number) => void; withSpread?: boolean; id?: string }) {
+  const t = useT();
+  const months = withSpread ? SALE_MONTHS : SALE_MONTHS.filter((m) => m > 0);
+  return (
+    <select
+      id={id}
+      value={String(value)}
+      onChange={(e) => onChange(+e.target.value)}
+      className="bg-stone-900 border border-stone-600 text-white text-base rounded-lg px-3 py-2.5 focus:outline-none focus:ring-2 focus:ring-amber-500/50 focus:border-amber-500"
+    >
+      {months.map((m) => <option key={m} value={String(m)}>{monthName(t, m)}</option>)}
+    </select>
   );
 }
 
@@ -845,6 +946,15 @@ function SaleCard({
         </label>
       </div>
 
+      <label className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-3">
+        <span className="text-sm text-white font-medium">{t('sale.month')}</span>
+        <MonthSelect
+          value={+(values[`${prefix}_month`] ?? 0)}
+          onChange={(m) => onChange(`${prefix}_month`, String(m))}
+          withSpread
+        />
+      </label>
+
       <div className="flex flex-wrap items-center justify-between gap-2 mt-3 text-sm">
         {ownPrice != null ? (
           <span className="text-stone-300">
@@ -926,6 +1036,351 @@ function speciesPanel(
   return items;
 }
 
+// ── Step: Your veld ──────────────────────────────────────────────────────────
+
+function LandStep({
+  values, onChange, currency, landHectares, preview, busy, failed, herdCounts, species,
+}: {
+  values: Record<string, string>;
+  onChange: (k: string, v: string) => void;
+  currency: Currency;
+  landHectares: number;
+  preview: ForecastPreview | undefined;
+  busy: boolean;
+  failed: boolean;
+  herdCounts: Record<string, string>;
+  species: Record<Species, boolean>;
+}) {
+  const t = useT();
+  // Until the farmer enters the grazing, the farm's size is used
+  const shown = { ...values, grazing_ha: values.grazing_ha ?? (landHectares > 0 ? String(landHectares) : '') };
+  const has = (s: Species, c: string) => species[s] && parseInt(herdCounts[herdKey(s, c)] || '0', 10) > 0;
+
+  return (
+    <div>
+      <StepHeader title={t('wizard.step.land')} description={t('land.description')} />
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-6">
+        <div>
+          <Question paramKey="grazing_ha" values={shown} onChange={onChange} currency={currency} />
+          <Question paramKey="ha_per_lsu" values={values} onChange={onChange} currency={currency} />
+          <div className="mt-4 rounded-xl bg-stone-800/60 px-4 py-3 text-base text-stone-300">
+            <p className="flex items-center gap-2 text-white font-medium mb-2">
+              <Info className="w-5 h-5 text-amber-400 flex-shrink-0" /> {t('land.guideTitle')}
+            </p>
+            <ul className="space-y-1 text-sm">
+              <li>{t('land.guideNorthEast')}</li>
+              <li>{t('land.guideCentre')}</li>
+              <li>{t('land.guideEastSouth')}</li>
+            </ul>
+            <p className="text-sm text-stone-400 mt-2">{t('land.guideNote')}</p>
+          </div>
+        </div>
+        <CalculatedPanel sticky items={landPanel(t, preview, busy, failed, has('cattle', 'cow'), has('sheep', 'ewe'))} />
+      </div>
+    </div>
+  );
+}
+
+/** The "Worked out for you" panel on the veld step: what the veld carries against the LSU each year */
+function landPanel(
+  t: TFunction, preview: ForecastPreview | undefined, busy: boolean, failed: boolean, hasCows: boolean, hasEwes: boolean,
+): CalculatedItem[] {
+  if (failed) return [{ label: t('wizard.workedOut'), value: '—', detail: t('flow.failed') }];
+  if (!preview) return [{ label: t('forecast.working'), value: '…' }];
+  const { land, years } = preview;
+  const cap = land.capacityLsu;
+  const lsu = years.map((y) => y.lsu ?? 0);
+  const whole = (n: number) => formatNumber(Math.round(n));
+  const items: CalculatedItem[] = [{
+    label: t('land.canCarry'),
+    value: cap != null ? t('land.lsu', { n: whole(cap) }) : '—',
+    detail: cap != null
+      ? t('land.canCarryDetail', { ha: formatNumber(land.grazingHa), per: formatNumber(land.haPerLsu) })
+      : t('land.noHectares'),
+  }];
+  if (years.length === 0 || lsu[0] === 0) return items;
+
+  // The first year the animals need more veld than there is, and what to sell to fit
+  const over = cap != null ? years.findIndex((y) => (y.lsu ?? 0) > cap) : -1;
+  let warning: string | undefined;
+  if (over >= 0 && cap != null) {
+    const excess = lsu[over] - cap;
+    const cows = Math.ceil(excess * KG_PER_LSU / DEFAULT_WEIGHTS_KG.cattle_cow);
+    const ewes = Math.ceil(excess * KG_PER_LSU / DEFAULT_WEIGHTS_KG.sheep_ewe);
+    const pct = Math.round(lsu[over] / cap * 100);
+    const first = over === 0
+      ? t('land.overNow', { pct })
+      : t('land.overLater', { year: years[over].year, lsu: whole(lsu[over]), cap: whole(cap) });
+    const suggestion = hasCows && hasEwes ? t('land.suggestBoth', { cows: formatNumber(cows), ewes: formatNumber(ewes) })
+      : hasEwes ? t('land.suggestEwes', { ewes: formatNumber(ewes) })
+      : t('land.suggestCows', { cows: formatNumber(cows) });
+    warning = `${first} ${suggestion}`;
+  }
+  items.push({
+    label: t('land.onVeld'),
+    value: `${lsu.map(whole).join(' → ')}${busy ? ' …' : ''}`,
+    detail: cap != null && cap > 0 ? t('land.usePct', { pct: Math.round(lsu[0] / cap * 100), year: years[0].year }) : undefined,
+    warning,
+  });
+  if (years[0].kgPerHa != null) {
+    items.push({
+      label: t('land.kgPerHa'),
+      value: t('land.kgPerHaValue', { n: formatNumber(Math.round(years[0].kgPerHa * 10) / 10) }),
+      detail: t('land.kgPerHaDetail', { year: years[0].year }),
+    });
+  }
+  return items;
+}
+
+// ── Step: Loans & cash ───────────────────────────────────────────────────────
+
+function MoneyStep({
+  values, onChange, currency, loans, onLoansChange, preview, busy, failed,
+}: {
+  values: Record<string, string>;
+  onChange: (k: string, v: string) => void;
+  currency: Currency;
+  loans: LoanDraft[];
+  onLoansChange: (loans: LoanDraft[]) => void;
+  preview: ForecastPreview | undefined;
+  busy: boolean;
+  failed: boolean;
+}) {
+  const t = useT();
+  const raw = values.opening_bank_balance ?? '0';
+  const [overdraft, setOverdraft] = useState((+raw || 0) < 0);
+  const amount = raw.replace('-', '');
+  const update = (i: number, patch: Partial<LoanDraft>) => onLoansChange(loans.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+  const add = () => onLoansChange([...loans, { key: newLoanKey(), name: '', balance: '', interestRatePct: '11', yearsLeft: '10', paymentMonth: 0 }]);
+
+  function setBalance(nextAmount: string, nextOverdraft: boolean) {
+    onChange('opening_bank_balance', nextOverdraft && nextAmount !== '' && +nextAmount !== 0 ? `-${nextAmount}` : nextAmount);
+  }
+
+  return (
+    <div>
+      <StepHeader title={t('wizard.step.money')} description={t('money.description')} />
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-6">
+        <div className="space-y-6">
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t('money.sectionLoans')}</h3>
+            <p className="text-sm text-stone-400 mb-3">{t('money.loansHint')}</p>
+            {loans.length === 0 && (
+              <p className="text-base text-stone-300 bg-stone-800/60 rounded-lg px-4 py-3 mb-3">{t('money.noLoans')}</p>
+            )}
+            <div className="space-y-3">
+              {loans.map((loan, i) => (
+                <LoanCard
+                  key={loan.key}
+                  loan={loan}
+                  onChange={(patch) => update(i, patch)}
+                  onRemove={() => onLoansChange(loans.filter((_, j) => j !== i))}
+                  currency={currency}
+                  year={preview?.loans?.[i]?.[0]}
+                  busy={busy}
+                />
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={add}
+              className="mt-3 inline-flex items-center gap-2 border border-amber-500/60 text-amber-300 hover:bg-amber-500/10 px-4 py-2.5 rounded-lg text-base font-medium transition-colors"
+            >
+              <Plus className="w-5 h-5" /> {t(loans.length === 0 ? 'money.addLoan' : 'money.addAnotherLoan')}
+            </button>
+          </section>
+
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t('money.sectionFamily')}</h3>
+            <Question paramKey="owner_living_monthly" values={values} onChange={onChange} currency={currency} />
+          </section>
+
+          <section>
+            <h3 className="text-lg text-amber-300 font-semibold mb-1">{t('money.sectionBank')}</h3>
+            <div className="py-3 border-b border-stone-800">
+              <label htmlFor="opening_bank_balance" className="block text-base text-white font-medium">{paramLabel(t, 'opening_bank_balance')}</label>
+              <p className="text-sm text-stone-400 mt-0.5 mb-3">{paramHint(t, 'opening_bank_balance')}</p>
+              <div className="flex flex-wrap items-center gap-3">
+                <Segmented
+                  label={paramLabel(t, 'opening_bank_balance')}
+                  value={overdraft ? 'overdraft' : 'credit'}
+                  onChange={(v) => { setOverdraft(v === 'overdraft'); setBalance(amount, v === 'overdraft'); }}
+                  options={[{ value: 'credit', label: t('money.inCredit') }, { value: 'overdraft', label: t('money.inOverdraft') }]}
+                />
+                <span className="flex items-center gap-2">
+                  <span className="text-sm text-stone-300">{currencySymbol(currency)}</span>
+                  <NumberInput id="opening_bank_balance" value={amount} onChange={(v) => setBalance(v, overdraft)} className="w-36" />
+                </span>
+              </div>
+            </div>
+            <div className="py-3">
+              <p className="text-base text-white font-medium">{paramLabel(t, 'sale_payment_delay_months')}</p>
+              <p className="text-sm text-stone-400 mt-0.5 mb-3">{paramHint(t, 'sale_payment_delay_months')}</p>
+              <Segmented
+                label={paramLabel(t, 'sale_payment_delay_months')}
+                value={values.sale_payment_delay_months === '0' ? '0' : '1'}
+                onChange={(v) => onChange('sale_payment_delay_months', v)}
+                options={[{ value: '0', label: t('money.paidSameMonth') }, { value: '1', label: t('money.paidNextMonth') }]}
+              />
+            </div>
+          </section>
+        </div>
+        <CalculatedPanel sticky items={moneyPanel(t, currency, preview, busy, failed, loans.length)} />
+      </div>
+    </div>
+  );
+}
+
+/** One loan: what it is for, what is owed, the interest rate, years left and when it is paid */
+function LoanCard({
+  loan, onChange, onRemove, currency, year, busy,
+}: {
+  loan: LoanDraft;
+  onChange: (patch: Partial<LoanDraft>) => void;
+  onRemove: () => void;
+  currency: Currency;
+  year: { interest: number; capital: number } | undefined;
+  busy: boolean;
+}) {
+  const t = useT();
+  const money = (v: number) => formatCurrency(v, currency);
+  const id = loan.key;
+  const payment = year ? year.interest + year.capital : 0;
+  return (
+    <div className="bg-stone-900 border border-stone-800 rounded-xl p-4">
+      <div className="flex flex-wrap sm:flex-nowrap items-end justify-between gap-3 mb-3">
+        <label htmlFor={`${id}-name`} className="flex-1 min-w-0">
+          <span className="block text-sm text-white font-medium">{t('loan.name')}</span>
+          <input
+            id={`${id}-name`}
+            type="text"
+            value={loan.name}
+            maxLength={100}
+            placeholder={t('loan.namePlaceholder')}
+            onChange={(e) => onChange({ name: e.target.value })}
+            className="mt-1 w-full bg-stone-900 border border-stone-600 text-white text-base placeholder-stone-500 rounded-lg px-3 py-2.5 focus:outline-none focus:ring-2 focus:ring-amber-500/50 focus:border-amber-500"
+          />
+        </label>
+        <button
+          type="button"
+          onClick={onRemove}
+          className="inline-flex items-center gap-1.5 px-3 py-2.5 text-sm text-stone-300 hover:text-red-400 hover:bg-red-400/10 rounded-lg transition-colors"
+        >
+          <Trash2 className="w-4 h-4" /> {t('loan.remove')}
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <label htmlFor={`${id}-balance`} className="block">
+          <span className="block text-sm text-white font-medium">{t('loan.balance')}</span>
+          <span className="block text-xs text-stone-400 mb-1">{t('loan.balanceHint')}</span>
+          <span className="flex items-center gap-2">
+            <span className="text-sm text-stone-300">{currencySymbol(currency)}</span>
+            <NumberInput id={`${id}-balance`} value={loan.balance} onChange={(v) => onChange({ balance: v })} className="w-36" />
+          </span>
+        </label>
+        <label htmlFor={`${id}-rate`} className="block">
+          <span className="block text-sm text-white font-medium">{t('loan.rate')}</span>
+          <span className="block text-xs text-stone-400 mb-1">{t('loan.rateHint')}</span>
+          <span className="flex items-center gap-2">
+            <NumberInput id={`${id}-rate`} value={loan.interestRatePct} onChange={(v) => onChange({ interestRatePct: v })} className="w-20" />
+            <span className="text-sm text-stone-300">{t('unit.pctYear')}</span>
+          </span>
+        </label>
+        <label htmlFor={`${id}-years`} className="block">
+          <span className="block text-sm text-white font-medium">{t('loan.years')}</span>
+          <span className="block text-xs text-stone-400 mb-1">{t('loan.yearsHint')}</span>
+          <span className="flex items-center gap-2">
+            <NumberInput id={`${id}-years`} integer value={loan.yearsLeft} onChange={(v) => onChange({ yearsLeft: v })} className="w-20" />
+            <span className="text-sm text-stone-300">{t('unit.years')}</span>
+          </span>
+        </label>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3 mt-3">
+        <span className="text-sm text-stone-300">{t('loan.howPaid')}</span>
+        <Segmented
+          label={t('loan.howPaid')}
+          value={loan.paymentMonth === 0 ? 'monthly' : 'yearly'}
+          onChange={(v) => onChange({ paymentMonth: v === 'monthly' ? 0 : (loan.paymentMonth || 7) })}
+          options={[{ value: 'monthly', label: t('loan.monthly') }, { value: 'yearly', label: t('loan.yearly') }]}
+        />
+        {loan.paymentMonth > 0 && (
+          <label className="flex items-center gap-2 text-sm text-stone-300">
+            {t('loan.inMonth')}
+            <MonthSelect value={loan.paymentMonth} onChange={(m) => onChange({ paymentMonth: m })} />
+          </label>
+        )}
+      </div>
+
+      {payment > 0 && (
+        <p className="text-sm text-stone-300 mt-3">
+          {t('loan.thisYear', { total: money(payment), interest: money(year!.interest), capital: money(year!.capital) })}
+          {busy && ' …'}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** The kind of a forecast line ("interest", "capital", …) from its stored details */
+function lineKind(description: string): string | undefined {
+  try {
+    return JSON.parse(description)?.k;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The "Worked out for you" panel on the money step: the first year's loans, profit and money left, and the lowest bank balance */
+function moneyPanel(
+  t: TFunction, currency: Currency, preview: ForecastPreview | undefined, busy: boolean, failed: boolean, loanCount: number,
+): CalculatedItem[] {
+  const money = (v: number) => formatCurrency(v, currency);
+  if (failed) return [{ label: t('wizard.workedOut'), value: '—', detail: t('flow.failed') }];
+  const first = preview?.years[0];
+  if (!preview || !first) return [{ label: t('forecast.working'), value: '…' }];
+  const dots = busy ? ' …' : '';
+  const sum = (kind: string) => first.lineItems.filter((l) => lineKind(l.description) === kind).reduce((s, l) => s + l.amount, 0);
+  const interest = sum('interest');
+  const capital = sum('capital');
+  const living = sum('living');
+  const left = first.cashLeft ?? first.netProfit - capital - living;
+
+  const items: CalculatedItem[] = [];
+  if (loanCount > 0) {
+    items.push({
+      label: t('money.loanPayments', { year: first.year }),
+      value: money(interest + capital) + dots,
+      detail: t('money.loanPaymentsDetail', { interest: money(interest), capital: money(capital) }),
+    });
+  }
+  items.push({
+    label: t('money.left', { year: first.year }),
+    value: money(left) + dots,
+    detail: t('money.leftDetail', { profit: money(first.netProfit), loans: money(capital), family: money(living) }),
+    warning: left < 0 ? t('money.leftShort') : undefined,
+  });
+
+  // The lowest bank balance over the years shown
+  let low: { balance: number; month: number; year: number } | null = null;
+  for (const y of preview.years) {
+    y.cashFlow?.months.forEach((m, i) => {
+      if (!low || m.balance < low.balance) low = { balance: m.balance, month: i + 1, year: y.year };
+    });
+  }
+  if (low) {
+    const { balance, month, year } = low as { balance: number; month: number; year: number };
+    items.push({
+      label: t('money.lowest', { n: preview.years.length }),
+      value: money(balance) + dots,
+      detail: t('money.lowestWhen', { month: monthName(t, month), year }),
+      warning: balance < 0 ? t('money.overdraftNeeded', { amount: money(-balance) }) : undefined,
+    });
+  }
+  return items;
+}
+
 // ── Step: Costs ──────────────────────────────────────────────────────────────
 
 function PeriodCostQuestion({
@@ -973,8 +1428,23 @@ function PeriodCostQuestion({
         </div>
       </div>
 
+      {prefix === 'lick' && (
+        <div className="flex flex-wrap items-center gap-3 mt-3">
+          <span className="text-sm text-stone-300">{t('costs.lickWhen')}</span>
+          <Segmented
+            label={t('costs.lickWhen')}
+            value={values.lick_months === 'winter' ? 'winter' : 'all'}
+            onChange={(v) => onChange('lick_months', v)}
+            options={[{ value: 'all', label: t('costs.lickAllYear') }, { value: 'winter', label: t('costs.lickWinter') }]}
+          />
+        </div>
+      )}
+
       <p className="text-sm text-stone-400 mt-3">
-        {formatCurrency(result.amount, currency)} × {result.period === 'quarter' ? t('costs.fourQuarters') : t('costs.twelveMonths')} ={' '}
+        {formatCurrency(result.amount, currency)} ×{' '}
+        {result.period === 'quarter'
+          ? (result.months === 12 ? t('costs.fourQuarters') : t('costs.quarters', { n: formatNumber(result.months / 3) }))
+          : (result.months === 12 ? t('costs.twelveMonths') : t('costs.months', { n: result.months }))} ={' '}
         <span className="text-white font-medium">{t('costs.aYear', { amount: formatCurrency(result.annual, currency) })}</span>
         {result.perLsuAnnual != null && (
           <> · <span className="text-amber-300 font-medium">{t('costs.perLsuYear', { amount: formatCurrency(result.perLsuAnnual, currency, 2) })}</span></>
@@ -1069,6 +1539,7 @@ function MoreCostsStep({
             {YEARLY_COST_KEYS.map((k) => (
               <Question key={k} paramKey={`${k}_cost_annual`} values={values} onChange={onChange} currency={currency} />
             ))}
+            <Question paramKey="equipment_reserve_annual" values={values} onChange={onChange} currency={currency} />
           </section>
           <section>
             <h3 className="text-lg text-amber-300 font-semibold mb-1">{t('more.sectionSelling')}</h3>
@@ -1086,7 +1557,7 @@ function MoreCostsStep({
 
         <CalculatedPanel
           items={[
-            { label: t('more.runningTotal'), value: aYear(derived.yearlyTotal) },
+            { label: t('more.runningTotal'), value: aYear(derived.yearlyTotal + derived.equipmentReserve) },
             { label: t('costs.allCosts'), value: aYear(derived.totalAnnualCosts), detail: t('more.allCostsDetail') },
             {
               label: t('more.sellingExample', { amount: money(100000) }),
@@ -1112,7 +1583,7 @@ function MoreCostsStep({
 // ── Step: Check & finish ─────────────────────────────────────────────────────
 
 function ReviewStep({
-  values, derived, preview, headCount, herdCounts, species, currency, onEdit,
+  values, derived, preview, headCount, herdCounts, species, currency, loans, landHectares, onEdit,
 }: {
   values: Record<string, string>;
   derived: DerivedValues;
@@ -1121,13 +1592,17 @@ function ReviewStep({
   herdCounts: Record<string, string>;
   species: Record<Species, boolean>;
   currency: Currency;
+  loans: Loan[];
+  landHectares: number;
   onEdit: (s: StepId) => void;
 }) {
   const t = useT();
   const money = (v: number, d = 0) => formatCurrency(v, currency, d);
+  const first = preview?.years[0];
   const perLsu = (v: number | null) => (v == null ? '—' : money(v, 2));
   const perPeriod = (r: PeriodCostResult) =>
-    t(r.period === 'quarter' ? 'review.perQuarter' : 'review.perMonth', { amount: money(r.amount) });
+    t(r.period === 'quarter' ? 'review.perQuarter' : 'review.perMonth', { amount: money(r.amount) })
+    + (r.months < 12 ? ` · ${t('costs.lickWinter').toLowerCase()}` : '');
 
   const herdRows: [string, string][] = (['cattle', 'sheep'] as Species[])
     .filter((s) => species[s])
@@ -1158,7 +1633,7 @@ function ReviewStep({
               kg: formatNumber(terms.kg),
               basis: t(`sale.basis.${terms.basis}`),
               price: money(terms.pricePerKg, 2),
-            })
+            }) + ` · ${monthName(t, terms.month)}`
           : '…',
       ] as Row;
     });
@@ -1184,6 +1659,16 @@ function ReviewStep({
         [t('review.lsu'), formatNumber(Math.round(derived.lsu * 10) / 10)],
       ],
     },
+    {
+      title: t('wizard.step.land'), step: 'land', rows: [
+        [t('review.grazing'), `${formatNumber(+(values.grazing_ha ?? landHectares) || 0)} ha`],
+        [t('review.haPerLsu'), `${formatNumber(+values.ha_per_lsu || 0)} ha`],
+        [t('land.canCarry'), preview?.land.capacityLsu != null ? t('land.lsu', { n: formatNumber(Math.round(preview.land.capacityLsu)) }) : '—'],
+        [t('review.lsuNow'), first?.lsu != null && preview?.land.capacityLsu
+          ? `${formatNumber(Math.round(first.lsu))} (${Math.round(first.lsu / preview.land.capacityLsu * 100)}%)`
+          : '…', true],
+      ],
+    },
     ...(['cattle', 'sheep'] as Species[])
       .filter((s) => species[s] || !(species.cattle || species.sheep))
       .map((s) => ({ title: t(`species.${s}`), step: s as StepId, rows: speciesRows(s) })),
@@ -1195,6 +1680,22 @@ function ReviewStep({
         ...(species.sheep || !species.cattle ? [[paramLabel(t, 'sheep_transport_per_head'), money(+values.sheep_transport_per_head || 0)] as Row] : []),
         [paramLabel(t, 'price_inflation_pct'), `${values.price_inflation_pct}%`],
         [paramLabel(t, 'cost_inflation_pct'), `${values.cost_inflation_pct}%`],
+      ],
+    },
+    {
+      title: t('wizard.step.money'), step: 'money', rows: [
+        ...(loans.length === 0
+          ? [[t('money.sectionLoans'), t('review.noLoans')] as Row]
+          : loans.map((l, i) => [
+              l.name || t('review.loanN', { n: i + 1 }),
+              t('review.loanTerms', { amount: money(l.balance), pct: formatNumber(l.interestRatePct), n: l.yearsLeft }),
+            ] as Row)),
+        [t('review.family'), t('review.perMonth', { amount: money(+values.owner_living_monthly || 0) })],
+        [t('review.bank'), (+values.opening_bank_balance || 0) < 0
+          ? t('review.overdraft', { amount: money(-(+values.opening_bank_balance)) })
+          : money(+values.opening_bank_balance || 0)],
+        [paramLabel(t, 'sale_payment_delay_months'), t(values.sale_payment_delay_months === '0' ? 'money.paidSameMonth' : 'money.paidNextMonth')],
+        [t('money.left', { year: first?.year ?? '' }), first?.cashLeft != null ? money(first.cashLeft) : '…', true],
       ],
     },
   ];
@@ -1217,6 +1718,13 @@ function ReviewStep({
       perLsu: derived.lsu > 0 ? derived.yearly[k] / derived.lsu : null,
       step: 'more' as StepId,
     })),
+    {
+      label: paramLabel(t, 'equipment_reserve_annual'),
+      input: t('costs.aYear', { amount: money(derived.equipmentReserve) }),
+      annual: derived.equipmentReserve,
+      perLsu: derived.lsu > 0 ? derived.equipmentReserve / derived.lsu : null,
+      step: 'more' as StepId,
+    },
   ];
 
   const EditLink = ({ step }: { step: StepId }) => (

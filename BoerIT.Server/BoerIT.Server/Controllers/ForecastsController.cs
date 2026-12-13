@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BoerIT.Core.Models;
 using BoerIT.Server.DTOs;
+using BoerIT.Service.Forecasting;
 using BoerIT.Service.Interfaces;
 using Microsoft.AspNetCore.Mvc;
 
@@ -43,10 +44,13 @@ public class ForecastsController(IForecastService forecastService) : Authenticat
     public async Task<IActionResult> Preview(Guid farmId, [FromBody] PreviewForecastRequest request)
     {
         var years = Math.Clamp(request.Years ?? 5, 1, 20);
-        var preview = await forecastService.PreviewAsync(farmId, CurrentUserId, years, request.Parameters, request.Herd);
+        var loans = request.Loans?.Select(ParametersController.ToModel).ToList();
+        var preview = await forecastService.PreviewAsync(farmId, CurrentUserId, years, request.Parameters, request.Herd, loans);
         return Ok(new
         {
             years = preview.Years.Select(y => MapYear(y.Year)),
+            land = preview.Land,
+            loans = preview.Loans, // per loan, in the order sent: interest and capital each year
             cattle = new { years = preview.Years.Select(y => y.Cattle), sales = preview.Settings.Cattle.Sales.Values },
             sheep = new { years = preview.Years.Select(y => y.Sheep), sales = preview.Settings.Sheep.Sales.Values },
         });
@@ -70,6 +74,7 @@ public class ForecastsController(IForecastService forecastService) : Authenticat
         new(y.Id, y.Year, y.TotalIncome, y.TotalExpenses, y.NetProfit,
             y.Lsu, y.BreakEvenIncome, y.MarginOfSafetyPct, y.BreakEvenHead, y.ProfitPerHa,
             y.Herd is null ? null : JsonSerializer.Deserialize<Dictionary<string, int>>(y.Herd),
+            y.CapacityLsu, y.KgPerHa, y.CashLeft, ForecastEngine.ReadCashFlow(y.CashFlow),
             y.LineItems.Select(l => new ForecastLineItemResponse(
                 l.Id, l.Category, l.Enterprise, l.Description, l.Quantity, l.UnitPrice, l.Amount, l.Type
             )).ToList());

@@ -57,6 +57,15 @@ export const SALE_CLASSES = [
 export type SaleClass = typeof SALE_CLASSES[number];
 export type SaleChannel = 'auction' | 'abattoir';
 
+/** Months a class can be sold in: 1–12, or 0 for spread over the year */
+export const SALE_MONTHS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
+
+/** Lick fed only in winter is fed in these months (May to October) */
+export const WINTER_MONTHS = [5, 6, 7, 8, 9, 10];
+
+/** Hectares one LSU needs when the farmer has not said. Mirrors ForecastEngine.DefaultHaPerLsu. */
+export const DEFAULT_HA_PER_LSU = 15;
+
 /** Typical ox weights (live, carcass) when sold at about 1½ or 2½ years */
 export const OX_WEIGHTS = { 1: { live: 400, carcass: 215 }, 2: { live: 480, carcass: 260 } } as const;
 
@@ -87,15 +96,20 @@ export const DEFAULT_PARAMETERS = [
   { parameterKey: 'cattle_herd_change_pct',         parameterValue: '5',       unit: '% a year',    category: 'Cattle Production' },
   // Cattle: how each class is sold
   { parameterKey: 'cattle_weaner_m_live_kg',        parameterValue: '230',     unit: 'kg',          category: 'Cattle Sales' },
+  { parameterKey: 'cattle_weaner_m_month',          parameterValue: '5',       unit: 'month',       category: 'Cattle Sales' },
   { parameterKey: 'cattle_weaner_f_live_kg',        parameterValue: '210',     unit: 'kg',          category: 'Cattle Sales' },
+  { parameterKey: 'cattle_weaner_f_month',          parameterValue: '5',       unit: 'month',       category: 'Cattle Sales' },
   { parameterKey: 'cattle_ox_channel',              parameterValue: 'abattoir', unit: '',           category: 'Cattle Sales' },
   { parameterKey: 'cattle_ox_live_kg',              parameterValue: '400',     unit: 'kg',          category: 'Cattle Sales' },
+  { parameterKey: 'cattle_ox_month',                parameterValue: '9',       unit: 'month',       category: 'Cattle Sales' },
   { parameterKey: 'cattle_ox_carcass_kg',           parameterValue: '215',     unit: 'kg',          category: 'Cattle Sales' },
   { parameterKey: 'cattle_cull_cow_channel',        parameterValue: 'abattoir', unit: '',           category: 'Cattle Sales' },
   { parameterKey: 'cattle_cull_cow_live_kg',        parameterValue: '450',     unit: 'kg',          category: 'Cattle Sales' },
+  { parameterKey: 'cattle_cull_cow_month',          parameterValue: '6',       unit: 'month',       category: 'Cattle Sales' },
   { parameterKey: 'cattle_cull_cow_carcass_kg',     parameterValue: '225',     unit: 'kg',          category: 'Cattle Sales' },
   { parameterKey: 'cattle_old_bull_channel',        parameterValue: 'abattoir', unit: '',           category: 'Cattle Sales' },
   { parameterKey: 'cattle_old_bull_live_kg',        parameterValue: '750',     unit: 'kg',          category: 'Cattle Sales' },
+  { parameterKey: 'cattle_old_bull_month',          parameterValue: '6',       unit: 'month',       category: 'Cattle Sales' },
   { parameterKey: 'cattle_old_bull_carcass_kg',     parameterValue: '400',     unit: 'kg',          category: 'Cattle Sales' },
 
   // Sheep: lambs
@@ -113,15 +127,19 @@ export const DEFAULT_PARAMETERS = [
   { parameterKey: 'sheep_lamb_channel',             parameterValue: 'abattoir', unit: '',           category: 'Sheep Sales' },
   { parameterKey: 'sheep_lamb_live_kg',             parameterValue: '40',      unit: 'kg',          category: 'Sheep Sales' },
   { parameterKey: 'sheep_lamb_carcass_kg',          parameterValue: '18',      unit: 'kg',          category: 'Sheep Sales' },
+  { parameterKey: 'sheep_lamb_month',               parameterValue: '0',       unit: 'month',       category: 'Sheep Sales' },
   { parameterKey: 'sheep_older_lamb_channel',       parameterValue: 'abattoir', unit: '',           category: 'Sheep Sales' },
   { parameterKey: 'sheep_older_lamb_live_kg',       parameterValue: '50',      unit: 'kg',          category: 'Sheep Sales' },
   { parameterKey: 'sheep_older_lamb_carcass_kg',    parameterValue: '23',      unit: 'kg',          category: 'Sheep Sales' },
+  { parameterKey: 'sheep_older_lamb_month',         parameterValue: '0',       unit: 'month',       category: 'Sheep Sales' },
   { parameterKey: 'sheep_cull_ewe_channel',         parameterValue: 'abattoir', unit: '',           category: 'Sheep Sales' },
   { parameterKey: 'sheep_cull_ewe_live_kg',         parameterValue: '55',      unit: 'kg',          category: 'Sheep Sales' },
   { parameterKey: 'sheep_cull_ewe_carcass_kg',      parameterValue: '25',      unit: 'kg',          category: 'Sheep Sales' },
+  { parameterKey: 'sheep_cull_ewe_month',           parameterValue: '0',       unit: 'month',       category: 'Sheep Sales' },
   { parameterKey: 'sheep_old_ram_channel',          parameterValue: 'abattoir', unit: '',           category: 'Sheep Sales' },
   { parameterKey: 'sheep_old_ram_live_kg',          parameterValue: '80',      unit: 'kg',          category: 'Sheep Sales' },
   { parameterKey: 'sheep_old_ram_carcass_kg',       parameterValue: '36',      unit: 'kg',          category: 'Sheep Sales' },
+  { parameterKey: 'sheep_old_ram_month',            parameterValue: '0',       unit: 'month',       category: 'Sheep Sales' },
 
   // Operating costs
   { parameterKey: 'feed_cost_amount',               parameterValue: '5000',    unit: '{cur}',       category: 'Operating Costs' },
@@ -130,6 +148,7 @@ export const DEFAULT_PARAMETERS = [
   { parameterKey: 'lick_cost_period',               parameterValue: 'month',   unit: '',            category: 'Operating Costs' },
   { parameterKey: 'vet_cost_amount',                parameterValue: '4000',    unit: '{cur}',       category: 'Operating Costs' },
   { parameterKey: 'vet_cost_period',                parameterValue: 'quarter', unit: '',            category: 'Operating Costs' },
+  { parameterKey: 'lick_months',                    parameterValue: 'all',     unit: '',            category: 'Operating Costs' },
   { parameterKey: 'labour_cost_per_worker_monthly', parameterValue: '3500',    unit: '{cur} per month', category: 'Operating Costs' },
   { parameterKey: 'ration_per_worker_monthly',      parameterValue: '650',     unit: '{cur} per month', category: 'Operating Costs' },
   { parameterKey: 'worker_count',                   parameterValue: '2',       unit: 'workers',     category: 'Operating Costs' },
@@ -147,6 +166,17 @@ export const DEFAULT_PARAMETERS = [
   { parameterKey: 'cattle_transport_per_head',      parameterValue: '400',     unit: '{cur} per head', category: 'Selling Costs' },
   { parameterKey: 'sheep_transport_per_head',       parameterValue: '20',      unit: '{cur} per head', category: 'Selling Costs' },
 
+  // Saving for vehicles and equipment
+  { parameterKey: 'equipment_reserve_annual',       parameterValue: '30000',   unit: '{cur} per year', category: 'Running Costs' },
+
+  // The veld (grazing hectares is optional: the farm's size is used until the farmer enters it)
+  { parameterKey: 'ha_per_lsu',                     parameterValue: '15',      unit: 'ha per LSU',  category: 'Land' },
+
+  // Money: the family, the bank and when sales are paid
+  { parameterKey: 'owner_living_monthly',           parameterValue: '0',       unit: '{cur} per month', category: 'Money' },
+  { parameterKey: 'opening_bank_balance',           parameterValue: '0',       unit: '{cur}',       category: 'Money' },
+  { parameterKey: 'sale_payment_delay_months',      parameterValue: '1',       unit: 'months',      category: 'Money' },
+
   // Prices and costs going up
   { parameterKey: 'price_inflation_pct',            parameterValue: '4',       unit: '% a year',    category: 'Inflation' },
   { parameterKey: 'cost_inflation_pct',             parameterValue: '5',       unit: '% a year',    category: 'Inflation' },
@@ -158,3 +188,13 @@ export type ParameterKey = DefaultParameter['parameterKey'];
 export const PARAMETER_DEFS: Record<string, DefaultParameter> = Object.fromEntries(
   DEFAULT_PARAMETERS.map((p) => [p.parameterKey, p]),
 );
+
+/**
+ * Settings only stored once the farmer enters them. Without one the forecast
+ * uses something else: the NAU market price for a sale class, the farm's size
+ * for the grazing hectares.
+ */
+export function optionalParameter(key: string): { unit: string; category: string } {
+  if (key === 'grazing_ha') return { unit: 'ha', category: 'Land' };
+  return { unit: '{cur} per kg', category: key.startsWith('cattle_') ? 'Cattle Sales' : 'Sheep Sales' };
+}

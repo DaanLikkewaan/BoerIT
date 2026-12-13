@@ -16,7 +16,8 @@ public interface IForecastService
     Task<ForecastPreview> PreviewAsync(
         Guid farmId, Guid userId, int years,
         IReadOnlyDictionary<string, string?>? parameterOverrides,
-        IReadOnlyDictionary<string, int>? herdOverride);
+        IReadOnlyDictionary<string, int>? herdOverride,
+        IReadOnlyList<Loan>? loansOverride);
 
     Task<bool> DeleteForecastAsync(Guid forecastId, Guid farmId, Guid userId);
 }

@@ -13,7 +13,8 @@ public class ForecastService(
     IFarmRepository farmRepository,
     IParameterRepository parameterRepository,
     IForecastRepository forecastRepository,
-    IReferencePriceRepository referencePriceRepository) : IForecastService
+    IReferencePriceRepository referencePriceRepository,
+    ILoanRepository loanRepository) : IForecastService
 {
     public async Task<IEnumerable<Forecast>> GetForecastsAsync(Guid farmId, Guid userId)
     {
@@ -38,6 +39,7 @@ public class ForecastService(
         var livestockGroups = (await parameterRepository.GetLivestockGroupsAsync(farmId)).ToList();
         var paramDict = parameters.ToDictionary(p => p.ParameterKey, p => p.ParameterValue);
         var prices = await referencePriceRepository.GetLatestAsync();
+        var loans = await loanRepository.GetByFarmIdAsync(farmId);
         var baseYear = DateTime.UtcNow.Year;
 
         var forecast = new Forecast
@@ -54,8 +56,9 @@ public class ForecastService(
                 parameters = paramDict,
                 herd = livestockGroups.Select(g => new { g.Species, g.Category, g.CurrentCount, g.AverageWeightKg }),
                 prices = prices.Select(r => new { r.Species, r.SaleClass, r.Channel, r.Basis, r.Grade, r.PricePerKg, r.Source, asOf = r.AsOf.ToString("yyyy-MM-dd") }),
+                loans = loans.Select(l => new { l.Name, l.Balance, l.InterestRatePct, l.YearsLeft, l.PaymentMonth }),
             }),
-            Years = ForecastEngine.Run(baseYear, forecastYears, paramDict, livestockGroups, farm.LandHectares, prices),
+            Years = ForecastEngine.Run(baseYear, forecastYears, new FarmInputs(paramDict, livestockGroups, farm.LandHectares, prices, loans)),
         };
 
         return await forecastRepository.CreateAsync(forecast);
@@ -64,7 +67,8 @@ public class ForecastService(
     public async Task<ForecastPreview> PreviewAsync(
         Guid farmId, Guid userId, int years,
         IReadOnlyDictionary<string, string?>? parameterOverrides,
-        IReadOnlyDictionary<string, int>? herdOverride)
+        IReadOnlyDictionary<string, int>? herdOverride,
+        IReadOnlyList<Loan>? loansOverride)
     {
         await AssertOwnershipAsync(farmId, userId);
 
@@ -100,9 +104,12 @@ public class ForecastService(
                 .ToList();
 
         var prices = await referencePriceRepository.GetLatestAsync();
+        var loans = loansOverride ?? await loanRepository.GetByFarmIdAsync(farmId);
         return new ForecastPreview(
-            ForecastEngine.Simulate(DateTime.UtcNow.Year, years, paramDict, groups, farm.LandHectares, prices),
-            ModelSettings.From(paramDict, prices));
+            ForecastEngine.Simulate(DateTime.UtcNow.Year, years, new FarmInputs(paramDict, groups, farm.LandHectares, prices, loans)),
+            ModelSettings.From(paramDict, prices),
+            ForecastEngine.Land(paramDict, farm.LandHectares),
+            loans.Select(l => ForecastEngine.LoanSchedule(l, years)).ToList());
     }
 
     public async Task<bool> DeleteForecastAsync(Guid forecastId, Guid farmId, Guid userId)

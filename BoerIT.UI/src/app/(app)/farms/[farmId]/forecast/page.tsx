@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
 import { toast } from 'sonner';
-import { TrendingUp, TrendingDown, Loader2, ChevronDown, ChevronUp, Trash2, RefreshCw } from 'lucide-react';
+import { TrendingUp, TrendingDown, Loader2, ChevronDown, ChevronUp, Trash2, RefreshCw, AlertTriangle } from 'lucide-react';
 import { forecastsApi } from '@/lib/api/forecasts';
 import { PageLoader, ErrorMessage } from '@/components/ui/Feedback';
 import { cn, formatCurrency as formatAmount, formatDate, formatNumber } from '@/lib/utils';
@@ -14,15 +14,19 @@ import { usePreferences, useT, type TFunction } from '@/components/PreferencesPr
 import { SALE_CLASSES } from '@/constants/livestock';
 import type { MessageKey } from '@/lib/i18n';
 import type { Currency } from '@/types/farm';
-import type { Forecast, ForecastLineItem, ForecastSummary, ForecastYear } from '@/types/forecast';
+import type { CashFlow, Forecast, ForecastLineItem, ForecastSummary, ForecastYear } from '@/types/forecast';
 
 const YEAR_OPTIONS = [3, 5, 10];
 /** The order lines are listed in, whatever order the server returns them */
-const CATEGORY_ORDER = ['Cattle Sales', 'Sheep Sales', 'Feed', 'Lick', 'Veterinary', 'Labour', 'Running Costs', 'Animal Purchases', 'Selling Costs'];
+const CATEGORY_ORDER = [
+  'Cattle Sales', 'Sheep Sales', 'Feed', 'Lick', 'Veterinary', 'Labour', 'Running Costs', 'Animal Purchases', 'Selling Costs',
+  'Finance', 'Household',
+];
 const KEY_ORDER = [
   'sale',
   'tolliesOnHand', 'calvesSold', 'cullCows', 'oldBulls', 'lambsOnHand', 'lambsSold', 'cullEwes', 'oldRams',
-  'labour', 'rations', 'labourOnCost', 'bullsBought', 'ramsBought', 'transport', 'commission', 'levies', 'sellingPct',
+  'labour', 'rations', 'labourOnCost', 'yearlyCost', 'equipment', 'bullsBought', 'ramsBought', 'transport', 'commission', 'levies', 'sellingPct',
+  'interest', 'capital', 'living',
 ];
 const YEARLY_ORDER = ['fuel', 'repairs', 'insurance', 'electricity', 'admin'];
 const SALE_ORDER = SALE_CLASSES.map((c) => c.key as string);
@@ -51,6 +55,17 @@ const byLineOrder = (a: ForecastLineItem, b: ForecastLineItem) => lineSortKey(a)
 
 /** Whole numbers as they are, fractions (bulls replaced over their working life) to 2 decimals */
 const qty = (n: number) => (Number.isInteger(n) ? formatNumber(n) : n.toLocaleString('en-ZA', { maximumFractionDigits: 2 }));
+
+/** January … December (1–12) */
+const monthName = (t: TFunction, month: number) => t(`month.${month}` as MessageKey);
+
+/** The lowest bank balance in a year's cash flow, and the month (1–12) it falls in */
+function lowestBalance(flow: CashFlow): { balance: number; month: number } {
+  return flow.months.reduce(
+    (low, m, i) => (m.balance < low.balance ? { balance: m.balance, month: i + 1 } : low),
+    { balance: Infinity, month: 0 },
+  );
+}
 
 function useMoney() {
   const currency: Currency = useFarmStore((s) => s.activeFarm?.currency ?? 'ZAR');
@@ -83,14 +98,24 @@ function describeLine(item: ForecastLineItem, t: TFunction, money: Money): strin
       return t(`line.${d.k}`, { price: money(n(d.price)) });
     case 'transport':
       return t(d.sp === 'sheep' ? 'line.transportSheep' : 'line.transportCattle', { per: money(n(d.per), 2) });
-    case 'sale':
-      return t('line.sale', {
+    case 'sale': {
+      const text = t('line.sale', {
         name: t(`sale.${String(d.sp)}.${String(d.c)}` as MessageKey),
         channel: t(d.ch === 'abattoir' ? 'line.channel.abattoir' : 'line.channel.auction'),
         kg: n(d.kg).toLocaleString('en-ZA'),
         basis: t(d.b === 'carcass' ? 'sale.basis.carcass' : 'sale.basis.live'),
         ppk: money(n(d.ppk), 2),
       });
+      return n(d.mo) >= 1 ? t('line.soldIn', { line: text, month: monthName(t, n(d.mo)) }) : text;
+    }
+    case 'interest':
+      return t('line.interest', { name: String(d.name || t('line.loan')), pct: n(d.pct).toLocaleString('en-ZA'), bal: money(n(d.bal)) });
+    case 'capital':
+      return t('line.capital', { name: String(d.name || t('line.loan')), left: money(n(d.left)) });
+    case 'living':
+      return t('line.living');
+    case 'equipment':
+      return t('line.equipment');
     case 'commission':
     case 'levies':
       return t(`line.${d.k}`, { pct: n(d.pct).toLocaleString('en-ZA'), sales: money(n(d.sales)) });
@@ -98,6 +123,9 @@ function describeLine(item: ForecastLineItem, t: TFunction, money: Money): strin
       return t('line.sellingPct', { pct: n(d.pct).toLocaleString('en-ZA'), sales: money(n(d.sales)) });
     case 'periodCost': {
       const name = d.c === 'feed' ? t('line.feed') : d.c === 'lick' ? t('line.lick') : t('line.vet');
+      if (n(d.mo) > 0 && n(d.mo) < 12) {
+        return t(d.p === 'quarter' ? 'line.costQuarterWinter' : 'line.costMonthWinter', { name, amount: money(n(d.amt)) });
+      }
       return t(d.p === 'quarter' ? 'line.costQuarter' : 'line.costMonth', { name, amount: money(n(d.amt)) });
     }
     case 'yearlyCost':
@@ -116,7 +144,9 @@ function describeLine(item: ForecastLineItem, t: TFunction, money: Money): strin
 function quantityLine(item: ForecastLineItem, t: TFunction, money: Money): string | null {
   const d = lineDetails(item);
   const k = d?.k;
-  if (k === 'yearlyCost' || k === 'labourOnCost' || k === 'sellingPct' || k === 'commission' || k === 'levies') return null;
+  if (k === 'yearlyCost' || k === 'labourOnCost' || k === 'sellingPct' || k === 'commission' || k === 'levies'
+    || k === 'interest' || k === 'capital' || k === 'equipment') return null;
+  if (k === 'living') return t('forecast.monthsTimes', { n: qty(item.quantity), price: money(item.unitPrice) });
   if (k === 'periodCost') {
     return d?.pl == null ? null : t('forecast.lsuTimes', { n: qty(item.quantity), price: money(item.unitPrice, 2) });
   }
@@ -335,6 +365,8 @@ function ForecastDetail({
       </p>
       <p className="text-stone-300 text-base mb-4">{t('forecast.tapYear')}</p>
 
+      <Warnings years={forecast.years} />
+
       <NetProfitChart years={forecast.years} />
 
       <div className="space-y-3">
@@ -347,6 +379,41 @@ function ForecastDetail({
           />
         ))}
       </div>
+    </div>
+  );
+}
+
+/** Plain-words warnings across all years: too many animals for the veld, and when an overdraft is needed */
+function Warnings({ years }: { years: ForecastYear[] }) {
+  const money = useMoney();
+  const t = useT();
+  const over = years.find((y) => y.capacityLsu != null && y.lsu != null && y.lsu > y.capacityLsu);
+  let low: { balance: number; month: number; year: number } | null = null;
+  for (const y of years) {
+    if (!y.cashFlow) continue;
+    const l = lowestBalance(y.cashFlow);
+    if (l.balance < 0 && (!low || l.balance < low.balance)) low = { ...l, year: y.year };
+  }
+  if (!over && !low) return null;
+  const lowest = low as { balance: number; month: number; year: number } | null;
+  return (
+    <div className="space-y-2 mb-4">
+      {over && (
+        <p className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-base text-amber-200">
+          <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+          {t('forecast.overstockBanner', {
+            year: over.year,
+            lsu: formatNumber(Math.round(over.lsu!)),
+            cap: formatNumber(Math.round(over.capacityLsu!)),
+          })}
+        </p>
+      )}
+      {lowest && (
+        <p className="flex items-start gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-base text-red-200">
+          <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+          {t('forecast.overdraftBanner', { amount: money(-lowest.balance), month: monthName(t, lowest.month), year: lowest.year })}
+        </p>
+      )}
     </div>
   );
 }
@@ -409,6 +476,7 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
   const positive = year.netProfit >= 0;
   const income = year.lineItems.filter((l) => l.type === 'income').sort(byLineOrder);
   const expenses = year.lineItems.filter((l) => l.type === 'expense').sort(byLineOrder);
+  const cash = year.lineItems.filter((l) => l.type === 'cash').sort(byLineOrder);
 
   return (
     <div className="bg-stone-900 border border-stone-800 rounded-xl overflow-hidden">
@@ -438,6 +506,12 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
             <div>
               <span className="text-stone-400 text-sm block">{t('forecast.perHa')}</span>
               <span className={cn('font-medium', year.profitPerHa >= 0 ? 'text-emerald-400' : 'text-red-400')}>{money(year.profitPerHa)}</span>
+            </div>
+          )}
+          {cash.length > 0 && year.cashLeft != null && (
+            <div>
+              <span className="text-stone-400 text-sm block">{t('forecast.leftOver')}</span>
+              <span className={cn('font-medium', year.cashLeft >= 0 ? 'text-emerald-400' : 'text-red-400')}>{money(year.cashLeft)}</span>
             </div>
           )}
         </div>
@@ -481,13 +555,103 @@ function YearCard({ year, expanded, onToggle }: { year: ForecastYear; expanded: 
               </div>
             </div>
           </div>
+          {cash.length > 0 && <AfterCosts year={year} cash={cash} />}
+          {year.cashFlow && <CashFlowChart flow={year.cashFlow} year={year.year} />}
         </div>
       )}
     </div>
   );
 }
 
-/** Break-even, margin of safety, profit per hectare and the herd at the start of the year */
+/** Profit, less what is paid back on loans and what the family lives on: the money left at the end of the year */
+function AfterCosts({ year, cash }: { year: ForecastYear; cash: ForecastLineItem[] }) {
+  const money = useMoney();
+  const t = useT();
+  const left = year.cashLeft ?? year.netProfit - cash.reduce((s, l) => s + l.amount, 0);
+  return (
+    <div className="mt-6 pt-4 border-t border-stone-800">
+      <h4 className="text-base font-semibold text-white mb-3">{t('forecast.afterCosts')}</h4>
+      <div className="space-y-3 text-base max-w-xl">
+        <div className="flex justify-between gap-4">
+          <span className="text-stone-200">{t(year.netProfit >= 0 ? 'forecast.profit' : 'forecast.loss')}</span>
+          <span className={cn('font-medium whitespace-nowrap', year.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400')}>{money(year.netProfit)}</span>
+        </div>
+        {cash.map((item) => (
+          <div key={item.id} className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <p className="text-stone-200">{describeLine(item, t, money)}</p>
+              {quantityLine(item, t, money) && <p className="text-stone-400 text-sm">{quantityLine(item, t, money)}</p>}
+            </div>
+            <span className="text-red-400 font-medium whitespace-nowrap">− {money(item.amount)}</span>
+          </div>
+        ))}
+        <div className="flex justify-between gap-4 pt-2 border-t border-stone-700 font-semibold">
+          <span className="text-white">{t('forecast.leftOverLong')}</span>
+          <span className={cn('whitespace-nowrap', left >= 0 ? 'text-emerald-400' : 'text-red-400')}>{money(left)}</span>
+        </div>
+        {left < 0 && <p className="text-sm text-red-300">{t('forecast.leftOverShort')}</p>}
+      </div>
+    </div>
+  );
+}
+
+/** The bank balance at the end of each month of the year, with the lowest point in words */
+function CashFlowChart({ flow, year }: { flow: CashFlow; year: number }) {
+  const money = useMoney();
+  const t = useT();
+  const balances = flow.months.map((m) => m.balance);
+  const max = Math.max(0, ...balances);
+  const min = Math.min(0, ...balances);
+  const range = max - min || 1;
+  const aboveZero = max / range;
+  const low = lowestBalance(flow);
+  const close = balances[balances.length - 1] ?? flow.opening;
+
+  return (
+    <div className="mt-6 pt-4 border-t border-stone-800">
+      <h4 className="text-base font-semibold text-white">{t('forecast.bankTitle')}</h4>
+      <p className="text-sm text-stone-400 mb-3">
+        {t('forecast.bankIntro', { opening: money(flow.opening), closing: money(close) })}
+      </p>
+      <div className="relative h-32">
+        <div className="absolute inset-x-0 border-t border-stone-600" style={{ top: `${aboveZero * 100}%` }} />
+        <div className="relative flex h-full gap-1">
+          {flow.months.map((m, i) => {
+            const positive = m.balance >= 0;
+            const height = (Math.abs(m.balance) / range) * 100;
+            return (
+              <div
+                key={i}
+                className="flex-1 relative h-full"
+                title={`${monthName(t, i + 1)} ${year}: ${money(m.balance)} (${t('forecast.bankInOut', { in: money(m.in), out: money(m.out) })})`}
+              >
+                <div
+                  className={cn('absolute inset-x-0', positive ? 'bg-sky-500/60 rounded-t' : 'bg-red-500/70 rounded-b')}
+                  style={{
+                    height: m.balance === 0 ? 0 : `max(${height}%, 2px)`,
+                    ...(positive ? { bottom: `${(1 - aboveZero) * 100}%` } : { top: `${aboveZero * 100}%` }),
+                  }}
+                />
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      <div className="flex gap-1 mt-1">
+        {flow.months.map((_, i) => (
+          <span key={i} className="flex-1 text-center text-xs text-stone-400">{monthName(t, i + 1).slice(0, 3)}</span>
+        ))}
+      </div>
+      <p className={cn('text-base mt-3', low.balance < 0 ? 'text-red-300 font-medium' : 'text-stone-300')}>
+        {low.balance < 0
+          ? t('forecast.bankOverdraft', { amount: money(-low.balance), month: monthName(t, low.month) })
+          : t('forecast.bankLowest', { amount: money(low.balance), month: monthName(t, low.month) })}
+      </p>
+    </div>
+  );
+}
+
+/** Break-even, margin of safety, profit per hectare, the veld and the herd at the start of the year */
 function YearSafety({ year, planned }: { year: ForecastYear; planned: number }) {
   const money = useMoney();
   const t = useT();
@@ -495,6 +659,7 @@ function YearSafety({ year, planned }: { year: ForecastYear; planned: number }) 
   const herd = Object.entries(year.herd ?? {}).filter(([, n]) => n > 0);
   // Forecasts made before these results were stored have none of them
   if (!hasSafety && year.profitPerHa == null && herd.length === 0) return null;
+  const veldPct = year.capacityLsu && year.lsu != null ? Math.round(year.lsu / year.capacityLsu * 100) : null;
 
   const pct = year.marginOfSafetyPct;
   return (
@@ -518,6 +683,18 @@ function YearSafety({ year, planned }: { year: ForecastYear; planned: number }) 
         <p className="text-red-400 font-medium">{t('forecast.noContribution')}</p>
       ) : null}
       {year.profitPerHa != null && <p className="text-stone-300">{t('forecast.profitPerHa', { amount: money(year.profitPerHa) })}</p>}
+      {veldPct != null && (
+        <p className={cn(veldPct > 100 ? 'text-red-400 font-medium' : 'text-stone-300')}>
+          {t(veldPct > 100 ? 'forecast.veldOver' : 'forecast.veldUse', {
+            lsu: formatNumber(Math.round(year.lsu!)),
+            cap: formatNumber(Math.round(year.capacityLsu!)),
+            pct: veldPct,
+          })}
+        </p>
+      )}
+      {year.kgPerHa != null && (
+        <p className="text-stone-300">{t('forecast.kgPerHa', { n: formatNumber(Math.round(year.kgPerHa * 10) / 10) })}</p>
+      )}
       {herd.length > 0 && (
         <p className="text-stone-300">
           {t('forecast.herdAtStart', { lsu: formatNumber(Math.round((year.lsu ?? 0) * 10) / 10) })}{' '}

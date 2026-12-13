@@ -95,10 +95,12 @@ public class ForecastRepository(string connectionString) : IForecastRepository
         const string yearSql = """
             INSERT INTO forecast_years
                 (id, forecast_id, year, total_income, total_expenses, net_profit,
-                 lsu, break_even_income, margin_of_safety_pct, break_even_head, profit_per_ha, herd)
+                 lsu, break_even_income, margin_of_safety_pct, break_even_head, profit_per_ha, herd,
+                 capacity_lsu, kg_per_ha, cash_left, cash_flow)
             VALUES
                 (@Id, @ForecastId, @Year, @TotalIncome, @TotalExpenses, @NetProfit,
-                 @Lsu, @BreakEvenIncome, @MarginOfSafetyPct, @BreakEvenHead, @ProfitPerHa, @Herd);
+                 @Lsu, @BreakEvenIncome, @MarginOfSafetyPct, @BreakEvenHead, @ProfitPerHa, @Herd,
+                 @CapacityLsu, @KgPerHa, @CashLeft, @CashFlow);
             """;
         await conn.ExecuteAsync(yearSql, year, tx);
 

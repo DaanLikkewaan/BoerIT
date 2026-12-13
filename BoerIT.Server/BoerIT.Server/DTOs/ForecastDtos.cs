@@ -1,3 +1,5 @@
+using BoerIT.Service.Forecasting;
+
 namespace BoerIT.Server.DTOs;
 
 public record GenerateForecastRequest(int ForecastYears);
@@ -5,12 +7,14 @@ public record GenerateForecastRequest(int ForecastYears);
 /// <summary>
 /// Unsaved changes from the setup wizard. Parameters override the saved ones
 /// (null clears one, e.g. back to the market price); Herd replaces the saved
-/// herd counts when given ({ "cattle_cow": 120, ... }).
+/// herd counts when given ({ "cattle_cow": 120, ... }); Loans replaces the
+/// saved loans when given.
 /// </summary>
 public record PreviewForecastRequest(
     int? Years,
     Dictionary<string, string?>? Parameters,
-    Dictionary<string, int>? Herd);
+    Dictionary<string, int>? Herd,
+    List<LoanDto>? Loans);
 
 public record ForecastSummaryResponse(
     Guid Id,
@@ -41,6 +45,10 @@ public record ForecastYearResponse(
     decimal? BreakEvenHead,
     decimal? ProfitPerHa,
     Dictionary<string, int>? Herd,
+    decimal? CapacityLsu,
+    decimal? KgPerHa,
+    decimal? CashLeft,
+    CashFlow? CashFlow,
     List<ForecastLineItemResponse> LineItems);
 
 public record ForecastLineItemResponse(

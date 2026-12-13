@@ -11,4 +11,8 @@ public interface IParameterService
     Task<IEnumerable<LivestockGroup>> GetLivestockGroupsAsync(Guid farmId, Guid userId);
     Task<LivestockGroup> UpsertLivestockGroupAsync(Guid farmId, Guid userId, LivestockGroup group);
     Task<bool> DeleteLivestockGroupAsync(Guid farmId, Guid userId, Guid groupId);
+
+    Task<IReadOnlyList<Loan>> GetLoansAsync(Guid farmId, Guid userId);
+    /// <summary>Replaces all of the farm's loans; throws ArgumentException when one is not valid.</summary>
+    Task<IReadOnlyList<Loan>> ReplaceLoansAsync(Guid farmId, Guid userId, IReadOnlyList<Loan> loans);
 }
