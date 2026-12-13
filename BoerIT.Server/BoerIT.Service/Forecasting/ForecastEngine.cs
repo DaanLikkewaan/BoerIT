@@ -6,8 +6,8 @@ namespace BoerIT.Service.Forecasting;
 
 /// <summary>
 /// The year-by-year farm model. Pure maths, no database: given the farm's
-/// parameters, its herd, its size and the market price list, it works out
-/// every forecast year.
+/// parameters, its herd, its size, its loans and the market price list, it
+/// works out every forecast year.
 ///
 /// Each year, per species:
 ///  1. Breeding females (cows, ewes) give birth; some young die. Half the
@@ -21,13 +21,21 @@ namespace BoerIT.Service.Forecasting;
 ///  5. Bulls and rams are replaced over their working life, and bought or sold
 ///     to keep the same number per breeding female as the farm has today.
 ///  6. Every class sold has a channel (auction: price per kg live; abattoir:
-///     price per kg carcass), a weight and a price. Prices come from the
-///     reference price list unless the farmer typed their own.
+///     price per kg carcass), a weight, a price and a month it is sold in.
+///     Prices come from the reference price list unless the farmer typed their own.
 ///
 /// Farm-wide: feed, lick and vet are charged per large stock unit (LSU), so a
-/// cow costs more than a lamb. Labour, rations and other running costs are
-/// fixed. Auction commission is charged on auction sales, levies and insurance
-/// on all sales. Prices and costs rise with inflation each year.
+/// cow costs more than a lamb. Labour, rations, other running costs, the
+/// equipment reserve and loan interest are fixed. Auction commission is charged
+/// on auction sales, levies and insurance on all sales. Prices and costs rise
+/// with inflation each year.
+///
+/// Below the profit line: loan capital repaid and the family's living costs
+/// give the money left at the end of the year. Every line has the months it is
+/// paid in, which gives the bank balance month by month (sales are paid a
+/// month after the sale if the farmer says so, so a December sale can land in
+/// the next year). The grazing hectares and hectares per LSU give what the veld
+/// can carry, to compare with the LSU on the farm.
 ///
 /// The wizard shows the first years of this same model through the preview
 /// endpoint (POST /api/farms/{id}/forecasts/preview), so the two can't differ.
@@ -39,6 +47,9 @@ public static class ForecastEngine
 
     /// <summary>Employer's social security (0.9%) plus ECA (2%) on cash pay and rations, as in the NAU budgets</summary>
     public const decimal LabourOnCostPct = 2.9m;
+
+    /// <summary>Hectares of veld one LSU needs when the farmer has not said, roughly central Namibia in a normal year</summary>
+    public const decimal DefaultHaPerLsu = 15m;
 
     /// <summary>Typical live mass per animal class, used when the farmer has not entered one</summary>
     public static readonly IReadOnlyDictionary<string, decimal> DefaultWeightsKg = new Dictionary<string, decimal>
@@ -60,33 +71,34 @@ public static class ForecastEngine
     /// <summary>Costs that rise and fall with the herd or with sales; everything else is a fixed cost</summary>
     private static readonly HashSet<string> VariableCategories = ["Feed", "Lick", "Veterinary", "Selling Costs"];
 
+    private static readonly JsonSerializerOptions JsonWeb = new(JsonSerializerDefaults.Web);
+
     /// <summary>The forecast years only, as stored.</summary>
-    public static List<ForecastYear> Run(
-        int baseYear,
-        int years,
-        IReadOnlyDictionary<string, string> parameters,
-        IReadOnlyList<LivestockGroup> groups,
-        decimal landHectares,
-        IReadOnlyList<ReferencePrice> prices) =>
-        Simulate(baseYear, years, parameters, groups, landHectares, prices).Select(y => y.Year).ToList();
+    public static List<ForecastYear> Run(int baseYear, int years, FarmInputs inputs) =>
+        Simulate(baseYear, years, inputs).Select(y => y.Year).ToList();
+
+    /// <summary>The grazing, and how many LSU it can carry, from the farm's size and settings.</summary>
+    public static LandSummary Land(IReadOnlyDictionary<string, string> parameters, decimal landHectares)
+    {
+        var grazing = TryParam(parameters, "grazing_ha") is { } g and > 0 ? g : landHectares;
+        var haPerLsu = Param(parameters, "ha_per_lsu", DefaultHaPerLsu);
+        return new LandSummary(grazing, haPerLsu, grazing > 0 && haPerLsu > 0 ? Math.Round(grazing / haPerLsu, 1) : null);
+    }
 
     /// <summary>The forecast years with the herd flow and sales of each species, for the wizard preview.</summary>
-    public static List<EngineYear> Simulate(
-        int baseYear,
-        int years,
-        IReadOnlyDictionary<string, string> parameters,
-        IReadOnlyList<LivestockGroup> groups,
-        decimal landHectares,
-        IReadOnlyList<ReferencePrice> prices)
+    public static List<EngineYear> Simulate(int baseYear, int years, FarmInputs inputs)
     {
+        var (parameters, groups, landHectares, prices, loans) = inputs;
         var settings = ModelSettings.From(parameters, prices);
+        var land = Land(parameters, landHectares);
         var herd = groups.ToDictionary(g => $"{g.Species}_{g.Category}", g => g.CurrentCount);
         var weights = DefaultWeightsKg.ToDictionary(
             kv => kv.Key,
             kv => groups.FirstOrDefault(g => $"{g.Species}_{g.Category}" == kv.Key)?.AverageWeightKg is { } w and > 0 ? w : kv.Value);
 
         decimal WeightOf(string key) => weights.GetValueOrDefault(key, 0m);
-        decimal LsuOf(IReadOnlyDictionary<string, int> h) => h.Sum(kv => kv.Value * WeightOf(kv.Key)) / KgPerLsu;
+        decimal MassOf(IReadOnlyDictionary<string, int> h) => h.Sum(kv => kv.Value * WeightOf(kv.Key));
+        decimal LsuOf(IReadOnlyDictionary<string, int> h) => MassOf(h) / KgPerLsu;
 
         // Bulls and rams per breeding female today; kept the same as the herd changes
         decimal SireRatio(BreedingSettings s)
@@ -99,55 +111,80 @@ public static class ForecastEngine
         var cattleStart = herd.GetValueOrDefault(settings.Cattle.BreedersKey);
         var sheepStart = herd.GetValueOrDefault(settings.Sheep.BreedersKey);
 
+        var loanSchedules = loans.Select(l => (Loan: l, Years: LoanSchedule(l, years))).ToList();
         var baseLsu = LsuOf(herd);
+        var balance = settings.OpeningBalance;
+        decimal carryIn = 0m, carryOut = 0m; // money from a December sale that only arrives in January
         var result = new List<EngineYear>();
 
         for (int i = 0; i < years; i++)
         {
             var priceFactor = Factor(settings.PriceInflationPct, i);
             var costFactor = Factor(settings.CostInflationPct, i);
-            var lines = new List<ForecastLineItem>();
+            var ledger = new Ledger();
             var next = new Dictionary<string, int>(herd);
             var lsu = LsuOf(herd);
 
             // ── Animals ──────────────────────────────────────────────────────
-            var cattle = SimulateSpecies(settings.Cattle, cattleRatio, cattleStart, i, herd, next, priceFactor, costFactor, lines);
-            var sheep = SimulateSpecies(settings.Sheep, sheepRatio, sheepStart, i, herd, next, priceFactor, costFactor, lines);
+            var cattle = SimulateSpecies(settings.Cattle, cattleRatio, cattleStart, i, herd, next, priceFactor, costFactor, settings.PaymentDelayMonths, ledger);
+            var sheep = SimulateSpecies(settings.Sheep, sheepRatio, sheepStart, i, herd, next, priceFactor, costFactor, settings.PaymentDelayMonths, ledger);
 
             // ── Herd costs, shared by LSU ────────────────────────────────────
-            lines.Add(PerLsuCost("Feed", "feed", settings.Feed, baseLsu, lsu, costFactor));
-            lines.Add(PerLsuCost("Lick", "lick", settings.Lick, baseLsu, lsu, costFactor));
-            lines.Add(PerLsuCost("Veterinary", "vet", settings.Vet, baseLsu, lsu, costFactor));
+            ledger.Add(PerLsuCost("Feed", "feed", settings.Feed, baseLsu, lsu, costFactor), settings.Feed.When);
+            ledger.Add(PerLsuCost("Lick", "lick", settings.Lick, baseLsu, lsu, costFactor), settings.Lick.When);
+            ledger.Add(PerLsuCost("Veterinary", "vet", settings.Vet, baseLsu, lsu, costFactor), settings.Vet.When);
 
             // ── Labour ───────────────────────────────────────────────────────
             var wage = Round(settings.WageMonthly * costFactor);
             var ration = Round(settings.RationMonthly * costFactor);
             var wageTotal = Round(wage * 12 * settings.Workers);
             var rationTotal = Round(ration * 12 * settings.Workers);
-            lines.AddIfAny(Expense("Labour", null, new { k = "labour", n = settings.Workers, m = wage }, settings.Workers, wage * 12, wageTotal));
-            lines.AddIfAny(Expense("Labour", null, new { k = "rations", n = settings.Workers, m = ration }, settings.Workers, ration * 12, rationTotal));
+            ledger.Add(Expense("Labour", null, new { k = "labour", n = settings.Workers, m = wage }, settings.Workers, wage * 12, wageTotal), Months.Even());
+            ledger.Add(Expense("Labour", null, new { k = "rations", n = settings.Workers, m = ration }, settings.Workers, ration * 12, rationTotal), Months.Even());
             var onCost = Round((wageTotal + rationTotal) * LabourOnCostPct / 100m);
-            lines.AddIfAny(Expense("Labour", null, new { k = "labourOnCost", pct = LabourOnCostPct }, 1, onCost, onCost));
+            ledger.Add(Expense("Labour", null, new { k = "labourOnCost", pct = LabourOnCostPct }, 1, onCost, onCost), Months.Even());
 
-            // ── Other running costs ──────────────────────────────────────────
+            // ── Other running costs, and saving for vehicles and equipment ───
             foreach (var key in YearlyCostKeys)
             {
                 var amount = Round(settings.YearlyCosts.GetValueOrDefault(key) * costFactor);
-                lines.AddIfAny(Expense("Running Costs", null, new { k = "yearlyCost", c = key, amt = amount }, 1, amount, amount));
+                ledger.Add(Expense("Running Costs", null, new { k = "yearlyCost", c = key, amt = amount }, 1, amount, amount), Months.Even());
             }
+            var reserve = Round(settings.EquipmentReserveAnnual * costFactor);
+            ledger.Add(Expense("Running Costs", null, new { k = "equipment", amt = reserve }, 1, reserve, reserve), Months.Even());
 
             // ── Selling costs: commission on auction sales, levies on all sales ─
-            var salesIncome = lines.Where(l => l.Type == "income").Sum(l => l.Amount);
+            var allSales = cattle.Sales.Concat(sheep.Sales).ToList();
+            decimal[] PaidLike(IEnumerable<SaleLine> sales) =>
+                Months.Mix(sales.Select(x => (x.Amount, Months.Shift(Months.Sale(x.Month), settings.PaymentDelayMonths))));
+            var salesIncome = ledger.Lines.Where(l => l.Type == "income").Sum(l => l.Amount);
             var auctionSales = cattle.AuctionSales + sheep.AuctionSales;
             var commission = Round(auctionSales * settings.AuctionCommissionPct / 100m);
-            lines.AddIfAny(Expense("Selling Costs", null, new { k = "commission", pct = settings.AuctionCommissionPct, sales = auctionSales }, 1, commission, commission));
+            ledger.Add(Expense("Selling Costs", null, new { k = "commission", pct = settings.AuctionCommissionPct, sales = auctionSales }, 1, commission, commission),
+                PaidLike(allSales.Where(x => x.Channel == "auction")));
             var levies = Round(salesIncome * settings.SellingCostPct / 100m);
-            lines.AddIfAny(Expense("Selling Costs", null, new { k = "levies", pct = settings.SellingCostPct, sales = salesIncome }, 1, levies, levies));
+            ledger.Add(Expense("Selling Costs", null, new { k = "levies", pct = settings.SellingCostPct, sales = salesIncome }, 1, levies, levies),
+                PaidLike(allSales));
+
+            // ── Loans: interest is a cost, capital paid back is not ──────────
+            foreach (var (loan, schedule) in loanSchedules)
+            {
+                var year = schedule[i];
+                var when = loan.PaymentMonth is >= 1 and <= 12 ? Months.At(loan.PaymentMonth) : Months.Even();
+                ledger.Add(Expense("Finance", null, new { k = "interest", name = loan.Name, pct = loan.InterestRatePct, bal = year.Start }, 1, year.Interest, year.Interest), when);
+                ledger.Add(Cash("Finance", new { k = "capital", name = loan.Name, left = year.End }, 1, year.Capital, year.Capital), when);
+            }
+
+            // ── The family's living costs ────────────────────────────────────
+            var living = Round(settings.OwnerLivingMonthly * costFactor);
+            ledger.Add(Cash("Household", new { k = "living", m = living }, 12, living, Round(living * 12)), Months.Even());
 
             // ── Totals and how safe the year is ──────────────────────────────
+            var lines = ledger.Lines;
             var totalIncome = salesIncome;
             var totalExpenses = lines.Where(l => l.Type == "expense").Sum(l => l.Amount);
             var netProfit = totalIncome - totalExpenses;
+            var cashLeft = netProfit - lines.Where(l => l.Type == "cash").Sum(l => l.Amount);
             var variable = lines.Where(l => l.Type == "expense" && VariableCategories.Contains(l.Category)).Sum(l => l.Amount);
             var fixedCosts = totalExpenses - variable;
             var contribution = totalIncome - variable;
@@ -164,7 +201,32 @@ public static class ForecastEngine
                     breakEvenHead = Math.Round(soldBySpecies[0].HeadSold * breakEvenIncome.Value / totalIncome, 1);
             }
 
-            var year = new ForecastYear
+            // ── Kg of animal produced on the veld: sold, plus herd growth, less bought ─
+            var soldKg = cattle.LiveKgSold + sheep.LiveKgSold;
+            var boughtKg = cattle.SiresBought * WeightOf(settings.Cattle.SiresKey) + sheep.SiresBought * WeightOf(settings.Sheep.SiresKey);
+            var producedKg = soldKg + MassOf(next) - MassOf(herd) - boughtKg;
+
+            // ── The bank balance month by month ──────────────────────────────
+            var moneyIn = new decimal[Months.Slots];
+            var moneyOut = new decimal[Months.Slots];
+            moneyIn[0] += carryIn;
+            moneyOut[0] += carryOut;
+            foreach (var line in lines)
+            {
+                var split = Months.Allocate(line.Amount, ledger.When[line]);
+                var target = line.Type == "income" ? moneyIn : moneyOut;
+                for (int m = 0; m < Months.Slots; m++) target[m] += split[m];
+            }
+            var opening = balance;
+            var months = new List<MonthCash>(12);
+            for (int m = 0; m < 12; m++)
+            {
+                balance += moneyIn[m] - moneyOut[m];
+                months.Add(new MonthCash(Round(moneyIn[m]), Round(moneyOut[m]), Round(balance)));
+            }
+            (carryIn, carryOut) = (moneyIn[12], moneyOut[12]);
+
+            var forecastYear = new ForecastYear
             {
                 Id = Guid.NewGuid(),
                 Year = baseYear + i,
@@ -177,13 +239,56 @@ public static class ForecastEngine
                 BreakEvenHead = breakEvenHead,
                 ProfitPerHa = landHectares > 0 ? Round(netProfit / landHectares) : null,
                 Herd = JsonSerializer.Serialize(herd.Where(kv => kv.Value > 0).ToDictionary(kv => kv.Key, kv => kv.Value)),
+                CapacityLsu = land.CapacityLsu,
+                KgPerHa = land.GrazingHa > 0 ? Math.Round(producedKg / land.GrazingHa, 2) : null,
+                CashLeft = cashLeft,
+                CashFlow = JsonSerializer.Serialize(new CashFlow(Round(opening), months), JsonWeb),
                 LineItems = lines,
             };
-            result.Add(new EngineYear(year, cattle, sheep));
+            result.Add(new EngineYear(forecastYear, cattle, sheep));
 
             herd = next;
         }
 
+        return result;
+    }
+
+    /// <summary>A stored cash flow, read back.</summary>
+    public static CashFlow? ReadCashFlow(string? json) =>
+        string.IsNullOrEmpty(json) ? null : JsonSerializer.Deserialize<CashFlow>(json, JsonWeb);
+
+    // ── Loans ────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Interest and capital paid in each forecast year. The payment is the same
+    /// every time (an annuity) and pays the loan off in the years left on it.
+    /// </summary>
+    public static LoanYear[] LoanSchedule(Loan loan, int years)
+    {
+        var result = new LoanYear[years];
+        var monthly = loan.PaymentMonth is < 1 or > 12;
+        var periodsPerYear = monthly ? 12 : 1;
+        var periods = Math.Max(1, loan.YearsLeft) * periodsPerYear;
+        var rate = loan.InterestRatePct / 100m / periodsPerYear;
+        var payment = rate == 0
+            ? loan.Balance / periods
+            : loan.Balance * rate / (1 - (decimal)Math.Pow((double)(1 + rate), -periods));
+
+        var balance = loan.Balance;
+        var period = 0;
+        for (int y = 0; y < years; y++)
+        {
+            decimal start = balance, interest = 0m, capital = 0m;
+            for (int p = 0; p < periodsPerYear && period < periods && balance > 0; p++, period++)
+            {
+                var i = Round(balance * rate);
+                var c = period == periods - 1 ? balance : Math.Min(balance, Round(payment - i));
+                interest += i;
+                capital += c;
+                balance -= c;
+            }
+            result[y] = new LoanYear(Round(start), Round(interest), Round(capital), Round(balance));
+        }
         return result;
     }
 
@@ -198,7 +303,8 @@ public static class ForecastEngine
         Dictionary<string, int> next,
         decimal priceFactor,
         decimal costFactor,
-        List<ForecastLineItem> lines)
+        int paymentDelayMonths,
+        Ledger ledger)
     {
         var breeders = herd.GetValueOrDefault(s.BreedersKey);
         var replacements = herd.GetValueOrDefault(s.ReplacementsKey);
@@ -243,6 +349,7 @@ public static class ForecastEngine
         // ── Sales ────────────────────────────────────────────────────────────
         var sales = new List<SaleLine>();
         var salesCategory = s.Species == "cattle" ? "Cattle Sales" : "Sheep Sales";
+        decimal liveKgSold = 0m;
 
         void Sell(string saleClass, decimal head)
         {
@@ -251,10 +358,11 @@ public static class ForecastEngine
             var ppk = Round(terms.PricePerKg * priceFactor);
             var perHead = Round(terms.Kg * ppk);
             var line = Income(salesCategory, s.Species,
-                new { k = "sale", sp = s.Species, c = saleClass, ch = terms.Channel, b = terms.Basis, kg = terms.Kg, ppk },
+                new { k = "sale", sp = s.Species, c = saleClass, ch = terms.Channel, b = terms.Basis, kg = terms.Kg, ppk, mo = terms.Month },
                 head, perHead);
-            lines.AddIfAny(line);
-            sales.Add(new SaleLine(saleClass, head, terms.Channel, terms.Basis, terms.Kg, ppk, perHead, line.Amount));
+            if (ledger.Add(line, Months.Shift(Months.Sale(terms.Month), paymentDelayMonths)) is null) return;
+            sales.Add(new SaleLine(saleClass, head, terms.Channel, terms.Basis, terms.Kg, ppk, perHead, line.Amount, terms.Month));
+            liveKgSold += head * terms.LiveKg;
         }
 
         if (s.YoungMaleClass == s.YoungFemaleClass)
@@ -268,14 +376,18 @@ public static class ForecastEngine
         Sell(s.CullClass, culled);
         Sell(s.OldSireClass, siresSold);
 
-        // New sires bought
+        // New sires bought, in the month the old ones are sold
         var newSirePrice = Round(s.SirePrice * costFactor);
-        lines.AddIfAny(Expense("Animal Purchases", s.Species, new { k = s.SireBoughtLineKey, price = newSirePrice }, siresBought, newSirePrice, Round(siresBought * newSirePrice)));
+        ledger.Add(
+            Expense("Animal Purchases", s.Species, new { k = s.SireBoughtLineKey, price = newSirePrice }, siresBought, newSirePrice, Round(siresBought * newSirePrice)),
+            Months.Sale(s.Sales[s.OldSireClass].Month));
 
-        // Transport of everything sold
+        // Transport of everything sold, in the months the animals go
         var headSold = sales.Sum(x => x.Head);
         var transport = Round(s.TransportPerHead * costFactor);
-        lines.AddIfAny(Expense("Selling Costs", s.Species, new { k = "transport", sp = s.Species, per = transport }, headSold, transport, Round(headSold * transport)));
+        ledger.Add(
+            Expense("Selling Costs", s.Species, new { k = "transport", sp = s.Species, per = transport }, headSold, transport, Round(headSold * transport)),
+            Months.Mix(sales.Select(x => (x.Head, Months.Sale(x.Month)))));
 
         // The herd at the start of next year
         next[s.BreedersKey] = breedersNext;
@@ -288,22 +400,25 @@ public static class ForecastEngine
             s.Species, breeders, replacements, young, older, sires,
             born, deaths, culled, kept, weanersMale, weanersFemale, carried, grownSold,
             siresBought, siresSold, breedersNext,
-            sales, sales.Sum(x => x.Amount), sales.Where(x => x.Channel == "auction").Sum(x => x.Amount), headSold);
+            sales, sales.Sum(x => x.Amount), sales.Where(x => x.Channel == "auction").Sum(x => x.Amount), headSold,
+            Round(liveKgSold));
     }
 
     // ── Line helpers ─────────────────────────────────────────────────────────
 
     private static ForecastLineItem PerLsuCost(string category, string key, PeriodCost cost, decimal baseLsu, decimal lsu, decimal costFactor)
     {
+        // Months fed, when not all year (lick only in winter)
+        int? mo = cost.Months.Count < 12 ? cost.Months.Count : null;
         if (baseLsu <= 0)
         {
             var total = Round(cost.AnnualTotal * costFactor);
-            return Expense(category, null, new { k = "periodCost", c = key, amt = cost.Amount, p = cost.Period }, 1, total, total);
+            return Expense(category, null, new { k = "periodCost", c = key, amt = cost.Amount, p = cost.Period, mo }, 1, total, total);
         }
 
         var perLsu = cost.AnnualTotal / baseLsu * costFactor;
         return Expense(category, null,
-            new { k = "periodCost", c = key, amt = cost.Amount, p = cost.Period, pl = Round(perLsu) },
+            new { k = "periodCost", c = key, amt = cost.Amount, p = cost.Period, pl = Round(perLsu), mo },
             Math.Round(lsu, 2), Round(perLsu), Round(perLsu * lsu));
     }
 
@@ -331,6 +446,19 @@ public static class ForecastEngine
         Type = "expense",
     };
 
+    /// <summary>Money paid out that is not a cost of farming: loan capital, the family's living costs</summary>
+    private static ForecastLineItem Cash(string category, object details, decimal quantity, decimal unitPrice, decimal amount) => new()
+    {
+        Id = Guid.NewGuid(),
+        Category = category,
+        Enterprise = "farm",
+        Description = Describe(details),
+        Quantity = quantity,
+        UnitPrice = Round(unitPrice),
+        Amount = amount,
+        Type = "cash",
+    };
+
     /// <summary>
     /// Line descriptions are stored as small JSON objects ({"k": key, ...values})
     /// rather than English sentences, so the UI can show them in the user's
@@ -342,10 +470,20 @@ public static class ForecastEngine
 
     private static decimal Round(decimal v) => Math.Round(v, 2);
 
-    /// <summary>Adds a line only when it has something in it.</summary>
-    private static void AddIfAny(this List<ForecastLineItem> items, ForecastLineItem item)
+    /// <summary>The year's lines, each with the months it is paid in.</summary>
+    private sealed class Ledger
     {
-        if (item.Quantity > 0 && item.Amount != 0) items.Add(item);
+        public List<ForecastLineItem> Lines { get; } = [];
+        public Dictionary<ForecastLineItem, decimal[]> When { get; } = [];
+
+        /// <summary>Adds a line only when it has something in it; returns it, or null when left out.</summary>
+        public ForecastLineItem? Add(ForecastLineItem item, decimal[] when)
+        {
+            if (item.Quantity <= 0 || item.Amount == 0) return null;
+            Lines.Add(item);
+            When[item] = when;
+            return item;
+        }
     }
 
     internal static decimal Param(IReadOnlyDictionary<string, string> p, string key, decimal fallback) =>
@@ -369,19 +507,114 @@ public record SpeciesYear(
     int Born, int Deaths, int Culled, int Kept,
     int WeanersMaleSold, int WeanersFemaleSold, int Carried, int GrownSold,
     decimal SiresBought, decimal SiresSold, int BreedersNext,
-    IReadOnlyList<SaleLine> Sales, decimal Income, decimal AuctionSales, decimal HeadSold);
+    IReadOnlyList<SaleLine> Sales, decimal Income, decimal AuctionSales, decimal HeadSold,
+    decimal LiveKgSold);
 
-/// <summary>One class of animal sold in a year.</summary>
+/// <summary>One class of animal sold in a year. Month 0 means spread over the year.</summary>
 public record SaleLine(
     string SaleClass, decimal Head, string Channel, string Basis,
-    decimal Kg, decimal PricePerKg, decimal PricePerHead, decimal Amount);
+    decimal Kg, decimal PricePerKg, decimal PricePerHead, decimal Amount, int Month);
+
+/// <summary>Interest and capital paid on one loan in one forecast year, and what is owed before and after.</summary>
+public record LoanYear(decimal Start, decimal Interest, decimal Capital, decimal End);
+
+/// <summary>The bank balance at the start of a year and at the end of each month.</summary>
+public record CashFlow(decimal Opening, IReadOnlyList<MonthCash> Months);
+
+/// <summary>Money in and out in one month, and the bank balance at the end of it.</summary>
+public record MonthCash(decimal In, decimal Out, decimal Balance);
+
+/// <summary>The veld: hectares grazed, hectares one LSU needs, and how many LSU that carries.</summary>
+public record LandSummary(decimal GrazingHa, decimal HaPerLsu, decimal? CapacityLsu);
+
+/// <summary>Everything the forecast is worked out from.</summary>
+public record FarmInputs(
+    IReadOnlyDictionary<string, string> Parameters,
+    IReadOnlyList<LivestockGroup> Groups,
+    decimal LandHectares,
+    IReadOnlyList<ReferencePrice> Prices,
+    IReadOnlyList<Loan> Loans);
 
 // ── Settings ─────────────────────────────────────────────────────────────────
 
-/// <summary>A farm-wide cost entered per month or per quarter.</summary>
-public record PeriodCost(decimal Amount, string Period)
+/// <summary>
+/// A farm-wide cost entered per month or per quarter, paid in the given months
+/// (1–12). Lick fed only in winter is paid in May to October and costs 6 months' worth.
+/// </summary>
+public record PeriodCost(decimal Amount, string Period, IReadOnlyList<int> Months)
 {
-    public decimal AnnualTotal => Amount * (Period == "quarter" ? 4 : 12);
+    public static readonly int[] AllYear = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    public static readonly int[] Winter = [5, 6, 7, 8, 9, 10];
+
+    public decimal AnnualTotal => Amount * (Period == "quarter" ? Months.Count / 3m : Months.Count);
+
+    /// <summary>The months it is paid in: once a quarter (Jan, Apr, Jul, Oct) or spread over the months it is fed</summary>
+    public decimal[] When => Period == "quarter" && Months.Count == 12
+        ? Forecasting.Months.In([1, 4, 7, 10])
+        : Forecasting.Months.In(Months);
+}
+
+/// <summary>
+/// Shares of an amount per month: slots 0–11 are January to December of the
+/// year, slot 12 is January of the next year (a December sale paid a month later).
+/// </summary>
+public static class Months
+{
+    public const int Slots = 13;
+
+    public static decimal[] Even() => In(PeriodCost.AllYear);
+
+    public static decimal[] In(IReadOnlyCollection<int> months)
+    {
+        var w = new decimal[Slots];
+        if (months.Count == 0) return Even();
+        foreach (var m in months) w[Math.Clamp(m, 1, 12) - 1] += 1m / months.Count;
+        return w;
+    }
+
+    public static decimal[] At(int month) => In([month]);
+
+    /// <summary>A sale month: 1–12, or 0 for spread over the year</summary>
+    public static decimal[] Sale(int month) => month is >= 1 and <= 12 ? At(month) : Even();
+
+    /// <summary>The same shares, some months later (money paid after the sale)</summary>
+    public static decimal[] Shift(decimal[] w, int by)
+    {
+        var r = new decimal[Slots];
+        for (int i = 0; i < Slots; i++) r[Math.Min(i + Math.Max(by, 0), Slots - 1)] += w[i];
+        return r;
+    }
+
+    /// <summary>Shares weighted by amount, e.g. commission paid when the auction sales it is on are paid</summary>
+    public static decimal[] Mix(IEnumerable<(decimal Weight, decimal[] When)> parts)
+    {
+        var r = new decimal[Slots];
+        decimal total = 0m;
+        foreach (var (weight, when) in parts)
+        {
+            if (weight <= 0) continue;
+            total += weight;
+            for (int i = 0; i < Slots; i++) r[i] += weight * when[i];
+        }
+        if (total == 0) return Even();
+        for (int i = 0; i < Slots; i++) r[i] /= total;
+        return r;
+    }
+
+    /// <summary>An amount split by the shares, in cents, adding up exactly</summary>
+    public static decimal[] Allocate(decimal amount, decimal[] w)
+    {
+        var r = new decimal[Slots];
+        var last = -1;
+        for (int i = 0; i < Slots; i++)
+        {
+            if (w[i] == 0) continue;
+            r[i] = Math.Round(amount * w[i], 2);
+            last = i;
+        }
+        if (last >= 0) r[last] += amount - r.Sum();
+        return r;
+    }
 }
 
 /// <summary>
@@ -391,30 +624,34 @@ public record PeriodCost(decimal Amount, string Period)
 public record SaleClassDef(
     string Species, string Key, string[] Channels, string DefaultChannel,
     decimal DefaultLiveKg, decimal DefaultCarcassKg,
-    decimal FallbackAuctionPricePerKg, decimal FallbackAbattoirPricePerKg)
+    decimal FallbackAuctionPricePerKg, decimal FallbackAbattoirPricePerKg,
+    int DefaultMonth)
 {
+    /// <summary>Default months: weaners in May, cull cows and old bulls in June, oxen in September; sheep spread over the year (0)</summary>
     public static readonly SaleClassDef[] All =
     [
-        new("cattle", "weaner_m",   ["auction"],             "auction",  230m, 0m,   37.98m, 0m),
-        new("cattle", "weaner_f",   ["auction"],             "auction",  210m, 0m,   33.53m, 0m),
-        new("cattle", "ox",         ["auction", "abattoir"], "abattoir", 400m, 215m, 38.25m, 74.00m),
-        new("cattle", "cull_cow",   ["auction", "abattoir"], "abattoir", 450m, 225m, 31.51m, 64.00m),
-        new("cattle", "old_bull",   ["auction", "abattoir"], "abattoir", 750m, 400m, 34.92m, 60.00m),
-        new("sheep",  "lamb",       ["auction", "abattoir"], "abattoir", 40m,  18m,  38.80m, 93.04m),
-        new("sheep",  "older_lamb", ["auction", "abattoir"], "abattoir", 50m,  23m,  38.80m, 66.96m),
-        new("sheep",  "cull_ewe",   ["auction", "abattoir"], "abattoir", 55m,  25m,  38.80m, 62.61m),
-        new("sheep",  "old_ram",    ["auction", "abattoir"], "abattoir", 80m,  36m,  38.80m, 52.61m),
+        new("cattle", "weaner_m",   ["auction"],             "auction",  230m, 0m,   37.98m, 0m,     5),
+        new("cattle", "weaner_f",   ["auction"],             "auction",  210m, 0m,   33.53m, 0m,     5),
+        new("cattle", "ox",         ["auction", "abattoir"], "abattoir", 400m, 215m, 38.25m, 74.00m, 9),
+        new("cattle", "cull_cow",   ["auction", "abattoir"], "abattoir", 450m, 225m, 31.51m, 64.00m, 6),
+        new("cattle", "old_bull",   ["auction", "abattoir"], "abattoir", 750m, 400m, 34.92m, 60.00m, 6),
+        new("sheep",  "lamb",       ["auction", "abattoir"], "abattoir", 40m,  18m,  38.80m, 93.04m, 0),
+        new("sheep",  "older_lamb", ["auction", "abattoir"], "abattoir", 50m,  23m,  38.80m, 66.96m, 0),
+        new("sheep",  "cull_ewe",   ["auction", "abattoir"], "abattoir", 55m,  25m,  38.80m, 62.61m, 0),
+        new("sheep",  "old_ram",    ["auction", "abattoir"], "abattoir", 80m,  36m,  38.80m, 52.61m, 0),
     ];
 }
 
 /// <summary>
 /// How one class is sold: through which channel, the weight paid on (live at
 /// auction, carcass at the abattoir) and the price per kg. Where the price came
-/// from is kept so the wizard can show it.
+/// from is kept so the wizard can show it. LiveKg is the live weight whatever
+/// the channel, for kg produced per hectare. Month 0 means spread over the year.
 /// </summary>
 public record SaleTerms(
     string SaleClass, string Channel, string Basis, decimal Kg, decimal PricePerKg,
-    bool OwnPrice, decimal? MarketPricePerKg, string? Grade, string? Source, DateTime? AsOf)
+    bool OwnPrice, decimal? MarketPricePerKg, string? Grade, string? Source, DateTime? AsOf,
+    decimal LiveKg, int Month)
 {
     public decimal PricePerHead => Math.Round(Kg * PricePerKg, 2);
 
@@ -423,9 +660,9 @@ public record SaleTerms(
         var prefix = $"{def.Species}_{def.Key}";
         var channel = p.TryGetValue($"{prefix}_channel", out var c) && def.Channels.Contains(c) ? c : def.DefaultChannel;
         var basis = channel == "abattoir" ? "carcass" : "live";
-        var kg = channel == "abattoir"
-            ? ForecastEngine.Param(p, $"{prefix}_carcass_kg", def.DefaultCarcassKg)
-            : ForecastEngine.Param(p, $"{prefix}_live_kg", def.DefaultLiveKg);
+        var liveKg = ForecastEngine.Param(p, $"{prefix}_live_kg", def.DefaultLiveKg);
+        var kg = channel == "abattoir" ? ForecastEngine.Param(p, $"{prefix}_carcass_kg", def.DefaultCarcassKg) : liveKg;
+        var month = (int)Math.Clamp(ForecastEngine.Param(p, $"{prefix}_month", def.DefaultMonth), 0m, 12m);
 
         var market = prices.FirstOrDefault(r => r.Species == def.Species && r.SaleClass == def.Key && r.Channel == channel);
         var marketPrice = market?.PricePerKg
@@ -433,7 +670,7 @@ public record SaleTerms(
         var own = ForecastEngine.TryParam(p, $"{prefix}_price_{channel}");
 
         return new SaleTerms(def.Key, channel, basis, kg, own ?? marketPrice, own is not null,
-            marketPrice, market?.Grade, market?.Source, market?.AsOf);
+            marketPrice, market?.Grade, market?.Source, market?.AsOf, liveKg, month);
     }
 }
 
@@ -459,7 +696,9 @@ public record ModelSettings(
     decimal Workers, decimal WageMonthly, decimal RationMonthly,
     IReadOnlyDictionary<string, decimal> YearlyCosts,
     decimal SellingCostPct, decimal AuctionCommissionPct,
-    decimal PriceInflationPct, decimal CostInflationPct)
+    decimal PriceInflationPct, decimal CostInflationPct,
+    decimal EquipmentReserveAnnual, decimal OwnerLivingMonthly,
+    decimal OpeningBalance, int PaymentDelayMonths)
 {
     public static ModelSettings From(IReadOnlyDictionary<string, string> p, IReadOnlyList<ReferencePrice> prices)
     {
@@ -479,9 +718,10 @@ public record ModelSettings(
             .Where(d => d.Species == species)
             .ToDictionary(d => d.Key, d => SaleTerms.Resolve(d, p, prices));
 
-        PeriodCost Period(string prefix, decimal amount, string defaultPeriod = "month") => new(
+        PeriodCost Period(string prefix, decimal amount, string defaultPeriod = "month", int[]? months = null) => new(
             D($"{prefix}_cost_amount", amount),
-            p.TryGetValue($"{prefix}_cost_period", out var raw) ? (raw == "quarter" ? "quarter" : "month") : defaultPeriod);
+            p.TryGetValue($"{prefix}_cost_period", out var raw) ? (raw == "quarter" ? "quarter" : "month") : defaultPeriod,
+            months ?? PeriodCost.AllYear);
 
         var cattle = new BreedingSettings(
             "cattle", "cattle_cow", "cattle_heifer", "cattle_tolly", "cattle_ox", "cattle_bull",
@@ -520,7 +760,9 @@ public record ModelSettings(
 
         return new ModelSettings(
             cattle, sheep,
-            Period("feed", 5000m), Period("lick", 3000m), Period("vet", 4000m, "quarter"),
+            Period("feed", 5000m),
+            Period("lick", 3000m, months: p.GetValueOrDefault("lick_months") == "winter" ? PeriodCost.Winter : PeriodCost.AllYear),
+            Period("vet", 4000m, "quarter"),
             Workers: D("worker_count", 2m),
             WageMonthly: D("labour_cost_per_worker_monthly", 3500m),
             RationMonthly: D("ration_per_worker_monthly", 650m),
@@ -528,9 +770,13 @@ public record ModelSettings(
             SellingCostPct: D("selling_cost_pct", 1m),
             AuctionCommissionPct: D("auction_commission_pct", 6m),
             PriceInflationPct: D("price_inflation_pct", 4m),
-            CostInflationPct: D("cost_inflation_pct", 5m));
+            CostInflationPct: D("cost_inflation_pct", 5m),
+            EquipmentReserveAnnual: Math.Max(0m, D("equipment_reserve_annual", 30000m)),
+            OwnerLivingMonthly: Math.Max(0m, D("owner_living_monthly", 0m)),
+            OpeningBalance: D("opening_bank_balance", 0m),
+            PaymentDelayMonths: D("sale_payment_delay_months", 1m) >= 1 ? 1 : 0);
     }
 }
 
-/// <summary>An unsaved forecast run, with the settings it used.</summary>
-public record ForecastPreview(IReadOnlyList<EngineYear> Years, ModelSettings Settings);
+/// <summary>An unsaved forecast run, with the settings and veld it used.</summary>
+public record ForecastPreview(IReadOnlyList<EngineYear> Years, ModelSettings Settings, LandSummary Land, IReadOnlyList<LoanYear[]> Loans);

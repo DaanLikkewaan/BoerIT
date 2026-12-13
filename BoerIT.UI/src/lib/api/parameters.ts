@@ -1,4 +1,5 @@
 import { apiClient } from './client';
+import type { Loan } from '@/types/forecast';
 import type {
   FarmParameter,
   LivestockGroup,
@@ -26,4 +27,11 @@ export const parametersApi = {
 
   deleteLivestock: (farmId: string, groupId: string) =>
     apiClient.delete<void>(`/api/farms/${farmId}/parameters/livestock/${groupId}`),
+
+  // Loans: the whole list is replaced on every save
+  listLoans: (farmId: string) =>
+    apiClient.get<Loan[]>(`/api/farms/${farmId}/parameters/loans`),
+
+  replaceLoans: (farmId: string, loans: Loan[]) =>
+    apiClient.put<Loan[]>(`/api/farms/${farmId}/parameters/loans`, { loans }),
 };
