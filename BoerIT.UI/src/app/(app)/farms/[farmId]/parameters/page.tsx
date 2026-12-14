@@ -19,7 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import useSWR from 'swr';
 import { toast } from 'sonner';
-import { Loader2, Check, ArrowLeft, ArrowRight, Calculator, CloudCheck, Info, Plus, Trash2 } from 'lucide-react';
+import { Loader2, Check, ArrowLeft, ArrowRight, Calculator, CloudCheck, Info, Plus, Trash2, Sparkles, AlertTriangle, CheckCircle2 } from 'lucide-react';
 
 import { parametersApi } from '@/lib/api/parameters';
 import { forecastsApi } from '@/lib/api/forecasts';
@@ -34,6 +34,8 @@ import { PageLoader } from '@/components/ui/Feedback';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { useFarmCurrency, useFarmStore } from '@/store/farmStore';
 import { deriveValues, herdLsu, type DerivedValues, type PeriodCostResult } from '@/lib/calculations';
+import { buildTemplate, FARM_SYSTEMS, REGION_HA_PER_LSU, REGIONS, type FarmSystem, type Region, type TemplateResult } from '@/lib/templates';
+import { findMistakes, type Check as MistakeCheck } from '@/lib/checks';
 import { cn, currencySymbol, formatCurrency, formatDate, formatNumber } from '@/lib/utils';
 import type { Currency } from '@/types/farm';
 import type { ForecastPreview, Loan, SaleTerms, SpeciesPreview } from '@/types/forecast';
@@ -89,6 +91,12 @@ const toLoan = (d: LoanDraft): Loan => ({
 });
 
 /** Whole numbers as they are, fractions (bulls bought over their working life) to 2 decimals */
+/** A typed number, or 0 when the box is empty or not a number */
+const num = (v: string | undefined) => {
+  const n = parseFloat(v ?? '');
+  return Number.isFinite(n) ? n : 0;
+};
+
 const qty = (n: number) => (Number.isInteger(n) ? formatNumber(n) : n.toLocaleString('en-ZA', { maximumFractionDigits: 2 }));
 
 /** The value after it has stopped changing for `delay` ms */
@@ -320,6 +328,26 @@ export default function FarmSetupPage() {
     herdVersion.current++;
     setHerdDirty(true);
   }
+  /** Fills the herd and settings from an example farm; the farmer then changes what they know */
+  function applyTemplate(result: TemplateResult) {
+    const counts: Record<string, string> = {};
+    for (const s of ['cattle', 'sheep'] as Species[]) {
+      for (const c of SPECIES_CATEGORIES[s]) {
+        const n = result.herd[herdKey(s, c.value)] ?? 0;
+        counts[herdKey(s, c.value)] = n > 0 ? String(n) : '';
+      }
+    }
+    setHerdCounts(counts);
+    setSpecies({
+      cattle: Object.keys(result.herd).some((k) => k.startsWith('cattle_')),
+      sheep: Object.keys(result.herd).some((k) => k.startsWith('sheep_')),
+    });
+    herdVersion.current++;
+    setHerdDirty(true);
+    setParamEdits((prev) => ({ ...prev, ...result.params }));
+    toast.success(t('template.applied'));
+  }
+
   function changeLoans(next: LoanDraft[]) {
     setLoans(next);
     loansVersion.current++;
@@ -361,6 +389,8 @@ export default function FarmSetupPage() {
             counts={herdCounts}
             onCount={setCount}
             headCount={headCount}
+            grazingHa={num(values.grazing_ha) || landHectares}
+            onTemplate={applyTemplate}
           />
         )}
 
@@ -642,13 +672,15 @@ function MonthSelect({
 // ── Step: Your animals ───────────────────────────────────────────────────────
 
 function HerdStep({
-  species, onToggleSpecies, counts, onCount, headCount,
+  species, onToggleSpecies, counts, onCount, headCount, grazingHa, onTemplate,
 }: {
   species: Record<Species, boolean>;
   onToggleSpecies: (s: Species) => void;
   counts: Record<string, string>;
   onCount: (key: string, value: string) => void;
   headCount: number;
+  grazingHa: number;
+  onTemplate: (result: TemplateResult) => void;
 }) {
   const none = !species.cattle && !species.sheep;
   const t = useT();
@@ -656,6 +688,8 @@ function HerdStep({
   return (
     <div>
       <StepHeader title={t('wizard.step.herd')} description={t('herd.description')} />
+
+      <TemplatePanel hasAnimals={headCount > 0} grazingHa={grazingHa} onApply={onTemplate} />
 
       <p className="text-base text-white font-medium mb-3">{t('herd.which')}</p>
       <div className="grid grid-cols-2 gap-3 mb-6 max-w-md">
@@ -730,6 +764,141 @@ function HerdStep({
           {t('herd.total')} <span className="text-amber-400 text-xl font-semibold">{formatNumber(headCount)}</span>
         </p>
       )}
+    </div>
+  );
+}
+
+/**
+ * "Start from a farm like mine": region, what the farm keeps and its hectares
+ * fill in the herd and costs from the NAU example budgets. Open by itself on a
+ * new farm; on a farm with animals it is a link, and asks before replacing them.
+ */
+function TemplatePanel({ hasAnimals, grazingHa, onApply }: {
+  hasAnimals: boolean;
+  grazingHa: number;
+  onApply: (result: TemplateResult) => void;
+}) {
+  const t = useT();
+  const [open, setOpen] = useState(!hasAnimals);
+  const [region, setRegion] = useState<Region | null>(null);
+  const [systems, setSystems] = useState<FarmSystem[]>([]);
+  const [hectares, setHectares] = useState(grazingHa > 0 ? String(Math.round(grazingHa)) : '');
+  const [confirming, setConfirming] = useState(false);
+
+  const result = region ? buildTemplate(region, systems, num(hectares)) : null;
+
+  function toggle(system: FarmSystem) {
+    setConfirming(false);
+    setSystems((prev) => {
+      if (prev.includes(system)) return prev.filter((s) => s !== system);
+      // One way of farming cattle at a time
+      const others = system === 'lamb' ? prev : prev.filter((s) => s === 'lamb');
+      return [...others, system];
+    });
+  }
+
+  function apply() {
+    if (!result) return;
+    if (hasAnimals && !confirming) { setConfirming(true); return; }
+    onApply(result);
+    setConfirming(false);
+    setOpen(false);
+  }
+
+  if (!open) {
+    return (
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className="inline-flex items-center gap-2 mb-6 text-amber-400 hover:text-amber-300 text-base font-medium underline underline-offset-2"
+      >
+        <Sparkles className="w-4 h-4" /> {t(hasAnimals ? 'template.startAgain' : 'template.open')}
+      </button>
+    );
+  }
+
+  const choice = (selected: boolean) => cn(
+    'rounded-xl border-2 px-4 py-3 text-left transition-colors',
+    selected ? 'border-amber-500 bg-amber-500/10' : 'border-stone-700 hover:border-stone-500',
+  );
+  const herdText = result
+    ? [
+        result.herd.cattle_cow ? t('template.cows', { n: formatNumber(result.herd.cattle_cow) }) : null,
+        result.herd.sheep_ewe ? t('template.ewes', { n: formatNumber(result.herd.sheep_ewe) }) : null,
+      ].filter(Boolean).join(t('template.and'))
+    : '';
+
+  return (
+    <div className="mb-6 rounded-xl border border-amber-500/40 bg-amber-500/5 p-4 sm:p-5">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h3 className="flex items-center gap-2 text-lg text-white font-semibold">
+            <Sparkles className="w-5 h-5 text-amber-400" /> {t('template.title')}
+          </h3>
+          <p className="text-stone-300 text-base mt-1">{t('template.intro')}</p>
+        </div>
+        {hasAnimals && (
+          <button type="button" onClick={() => setOpen(false)} className="text-stone-300 hover:text-white text-sm px-2 py-1 rounded-lg hover:bg-stone-800">
+            {t('template.close')}
+          </button>
+        )}
+      </div>
+
+      <p className="text-base text-white font-medium mt-5 mb-2">{t('template.where')}</p>
+      <div className="grid sm:grid-cols-3 gap-2">
+        {REGIONS.map((r) => (
+          <button key={r} type="button" role="radio" aria-checked={region === r} onClick={() => { setRegion(r); setConfirming(false); }} className={choice(region === r)}>
+            <span className="block text-base text-white font-semibold">{t(`template.region.${r}` as MessageKey)}</span>
+            <span className="block text-sm text-stone-400">{t('template.regionHint', { n: REGION_HA_PER_LSU[r] })}</span>
+          </button>
+        ))}
+      </div>
+
+      <p className="text-base text-white font-medium mt-5 mb-2">{t('template.what')}</p>
+      <div className="grid sm:grid-cols-3 gap-2">
+        {FARM_SYSTEMS.map((s) => (
+          <button key={s} type="button" role="checkbox" aria-checked={systems.includes(s)} onClick={() => toggle(s)} className={choice(systems.includes(s))}>
+            <span className="block text-base text-white font-semibold">{t(`template.system.${s}` as MessageKey)}</span>
+            <span className="block text-sm text-stone-400">{t(`template.system.${s}.hint` as MessageKey)}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3 mt-5">
+        <label htmlFor="template-ha" className="text-base text-white font-medium">{t('param.grazing_ha.label')}</label>
+        <NumberInput id="template-ha" integer value={hectares} onChange={(v) => { setHectares(v); setConfirming(false); }} className="w-32" />
+        <span className="text-stone-300">{t('unit.ha')}</span>
+      </div>
+
+      {result && (
+        <p className="text-base text-stone-200 mt-5">
+          {t('template.result', { herd: herdText, lsu: formatNumber(Math.round(result.lsu)), cap: formatNumber(Math.round(result.capacityLsu)) })}
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center gap-3 mt-4">
+        <button
+          type="button"
+          onClick={apply}
+          disabled={!result}
+          className={cn(
+            'inline-flex items-center gap-2 font-semibold px-5 py-3 rounded-lg text-base transition-colors disabled:opacity-40 disabled:cursor-not-allowed',
+            confirming ? 'bg-red-500 hover:bg-red-600 text-paper' : 'bg-amber-500 hover:bg-amber-600 text-ink',
+          )}
+        >
+          {confirming ? t('template.yesReplace') : t('template.fill')}
+        </button>
+        {confirming && (
+          <>
+            <span className="text-sm text-red-200">{t('template.replaceWarning')}</span>
+            <button type="button" onClick={() => setConfirming(false)} className="text-sm text-stone-200 px-3 py-2 rounded-lg hover:bg-stone-800">
+              {t('common.cancel')}
+            </button>
+          </>
+        )}
+        {!result && <span className="text-sm text-stone-400">{t('template.chooseFirst')}</span>}
+      </div>
+      <p className="text-sm text-stone-400 mt-3">{t('template.source')}</p>
     </div>
   );
 }
@@ -1101,7 +1270,7 @@ function landPanel(
   if (years.length === 0 || lsu[0] === 0) return items;
 
   // The first year the animals need more veld than there is, and what to sell to fit
-  const over = cap != null ? years.findIndex((y) => (y.lsu ?? 0) > cap) : -1;
+  const over = cap != null ? years.findIndex((y) => Math.round(y.lsu ?? 0) > Math.round(cap)) : -1;
   let warning: string | undefined;
   if (over >= 0 && cap != null) {
     const excess = lsu[over] - cap;
@@ -1733,9 +1902,36 @@ function ReviewStep({
     </button>
   );
 
+  const herdNumbers = Object.fromEntries((['cattle', 'sheep'] as Species[]).flatMap((s) =>
+    SPECIES_CATEGORIES[s].map((c) => [herdKey(s, c.value), species[s] ? parseInt(herdCounts[herdKey(s, c.value)] || '0', 10) : 0])));
+  const mistakes = findMistakes({ values, herd: herdNumbers, derived, preview, loans, landHectares, currency });
+
   return (
     <div>
       <StepHeader title={t('wizard.step.review')} description={t('review.description')} />
+
+      {mistakes.length > 0 ? (
+        <div className="mb-5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
+          <h3 className="flex items-center gap-2 text-base font-semibold text-amber-200 mb-2">
+            <AlertTriangle className="w-5 h-5" /> {t('check.title', { n: mistakes.length })}
+          </h3>
+          <ul className="space-y-2">
+            {mistakes.map((m, i) => (
+              <li key={i} className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1 sm:gap-4 text-base text-stone-100">
+                <span>{checkText(m, t, money)}</span>
+                <button onClick={() => onEdit(m.step)} className="self-start flex-shrink-0 text-sm text-amber-400 hover:text-amber-300 underline underline-offset-2">
+                  {t('check.fix', { step: stepLabel(t, m.step) })}
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="text-sm text-stone-300 mt-3">{t('check.note')}</p>
+        </div>
+      ) : (
+        <p className="mb-5 flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-base text-emerald-200">
+          <CheckCircle2 className="w-5 h-5 flex-shrink-0" /> {t('check.none')}
+        </p>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 mb-5">
         {sections.map((s) => (
@@ -1803,4 +1999,27 @@ function ReviewStep({
       </div>
     </div>
   );
+}
+
+/** A mistake check in words, with its numbers formatted for the farmer */
+function checkText(check: MistakeCheck, t: TFunction, money: (v: number, d?: number) => string): string {
+  const v = check.vars ?? {};
+  const n = (x: unknown) => Number(x) || 0;
+  const what = String(v.what ?? '');
+  // A setting (e.g. cattle_cow_mortality_pct) or a sale class (e.g. cattle.ox)
+  const whatText = what.includes('.') ? t(`sale.${what}` as MessageKey) : what ? paramLabel(t, what) : '';
+  return t(check.key, {
+    ...v,
+    what: whatText,
+    pct: n(v.pct).toLocaleString('en-ZA'),
+    price: money(n(v.price), 2),
+    market: money(n(v.market), 2),
+    amount: money(n(v.amount)),
+    min: money(n(v.min)),
+    nau: money(n(v.nau)),
+    times: n(v.times).toLocaleString('en-ZA'),
+    ha: formatNumber(n(v.ha)),
+    land: formatNumber(n(v.land)),
+    n: formatNumber(n(v.n)),
+  });
 }

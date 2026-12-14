@@ -5,157 +5,16 @@ import Link from 'next/link';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
 import { toast } from 'sonner';
-import { TrendingUp, TrendingDown, Loader2, ChevronDown, ChevronUp, Trash2, RefreshCw, AlertTriangle } from 'lucide-react';
+import { TrendingUp, TrendingDown, Loader2, ChevronDown, ChevronUp, Trash2, RefreshCw, AlertTriangle, Printer } from 'lucide-react';
 import { forecastsApi } from '@/lib/api/forecasts';
 import { PageLoader, ErrorMessage } from '@/components/ui/Feedback';
-import { cn, formatCurrency as formatAmount, formatDate, formatNumber } from '@/lib/utils';
-import { useFarmStore } from '@/store/farmStore';
-import { usePreferences, useT, type TFunction } from '@/components/PreferencesProvider';
-import { SALE_CLASSES } from '@/constants/livestock';
+import { cn, formatDate, formatNumber } from '@/lib/utils';
+import { byLineOrder, describeLine, lowestBalance, monthName, qty, quantityLine, useMoney } from '@/lib/forecastLines';
+import { usePreferences, useT } from '@/components/PreferencesProvider';
 import type { MessageKey } from '@/lib/i18n';
-import type { Currency } from '@/types/farm';
 import type { CashFlow, Forecast, ForecastLineItem, ForecastSummary, ForecastYear } from '@/types/forecast';
 
 const YEAR_OPTIONS = [3, 5, 10];
-/** The order lines are listed in, whatever order the server returns them */
-const CATEGORY_ORDER = [
-  'Cattle Sales', 'Sheep Sales', 'Feed', 'Lick', 'Veterinary', 'Labour', 'Running Costs', 'Animal Purchases', 'Selling Costs',
-  'Finance', 'Household',
-];
-const KEY_ORDER = [
-  'sale',
-  'tolliesOnHand', 'calvesSold', 'cullCows', 'oldBulls', 'lambsOnHand', 'lambsSold', 'cullEwes', 'oldRams',
-  'labour', 'rations', 'labourOnCost', 'yearlyCost', 'equipment', 'bullsBought', 'ramsBought', 'transport', 'commission', 'levies', 'sellingPct',
-  'interest', 'capital', 'living',
-];
-const YEARLY_ORDER = ['fuel', 'repairs', 'insurance', 'electricity', 'admin'];
-const SALE_ORDER = SALE_CLASSES.map((c) => c.key as string);
-
-/** The JSON details stored in a line's description, or null for old plain-text lines */
-function lineDetails(item: ForecastLineItem): Record<string, unknown> | null {
-  try {
-    const d = JSON.parse(item.description);
-    return d && typeof d === 'object' ? d : null;
-  } catch {
-    return null;
-  }
-}
-
-function lineSortKey(item: ForecastLineItem): number {
-  const d = lineDetails(item);
-  const cat = CATEGORY_ORDER.indexOf(item.category);
-  const key = d ? KEY_ORDER.indexOf(String(d.k)) : -1;
-  const sub = d?.k === 'yearlyCost' ? YEARLY_ORDER.indexOf(String(d.c))
-    : d?.k === 'sale' ? SALE_ORDER.indexOf(String(d.c))
-    : d?.sp === 'sheep' ? 1 : 0;
-  return (cat < 0 ? 99 : cat) * 10000 + (key < 0 ? 99 : key) * 100 + Math.max(sub, 0);
-}
-
-const byLineOrder = (a: ForecastLineItem, b: ForecastLineItem) => lineSortKey(a) - lineSortKey(b);
-
-/** Whole numbers as they are, fractions (bulls replaced over their working life) to 2 decimals */
-const qty = (n: number) => (Number.isInteger(n) ? formatNumber(n) : n.toLocaleString('en-ZA', { maximumFractionDigits: 2 }));
-
-/** January … December (1–12) */
-const monthName = (t: TFunction, month: number) => t(`month.${month}` as MessageKey);
-
-/** The lowest bank balance in a year's cash flow, and the month (1–12) it falls in */
-function lowestBalance(flow: CashFlow): { balance: number; month: number } {
-  return flow.months.reduce(
-    (low, m, i) => (m.balance < low.balance ? { balance: m.balance, month: i + 1 } : low),
-    { balance: Infinity, month: 0 },
-  );
-}
-
-function useMoney() {
-  const currency: Currency = useFarmStore((s) => s.activeFarm?.currency ?? 'ZAR');
-  return (v: number, decimals = 0) => formatAmount(v, currency, decimals);
-}
-
-type Money = ReturnType<typeof useMoney>;
-
-/**
- * Forecast lines carry their details as JSON (see ForecastService.Describe) so
- * they can be shown in the user's language. Forecasts made before that have
- * plain English text, which is shown as it is.
- */
-function describeLine(item: ForecastLineItem, t: TFunction, money: Money): string {
-  const d = lineDetails(item);
-  if (!d) return item.description;
-  const n = (v: unknown) => Number(v) || 0;
-  switch (d.k) {
-    case 'tolliesOnHand':
-    case 'calvesSold':
-    case 'lambsOnHand':
-    case 'lambsSold':
-    case 'cullCows':
-    case 'oldBulls':
-    case 'cullEwes':
-    case 'oldRams':
-      return t(`line.${d.k}`, { kg: n(d.kg).toLocaleString('en-ZA'), ppk: money(n(d.ppk), 2) });
-    case 'bullsBought':
-    case 'ramsBought':
-      return t(`line.${d.k}`, { price: money(n(d.price)) });
-    case 'transport':
-      return t(d.sp === 'sheep' ? 'line.transportSheep' : 'line.transportCattle', { per: money(n(d.per), 2) });
-    case 'sale': {
-      const text = t('line.sale', {
-        name: t(`sale.${String(d.sp)}.${String(d.c)}` as MessageKey),
-        channel: t(d.ch === 'abattoir' ? 'line.channel.abattoir' : 'line.channel.auction'),
-        kg: n(d.kg).toLocaleString('en-ZA'),
-        basis: t(d.b === 'carcass' ? 'sale.basis.carcass' : 'sale.basis.live'),
-        ppk: money(n(d.ppk), 2),
-      });
-      return n(d.mo) >= 1 ? t('line.soldIn', { line: text, month: monthName(t, n(d.mo)) }) : text;
-    }
-    case 'interest':
-      return t('line.interest', { name: String(d.name || t('line.loan')), pct: n(d.pct).toLocaleString('en-ZA'), bal: money(n(d.bal)) });
-    case 'capital':
-      return t('line.capital', { name: String(d.name || t('line.loan')), left: money(n(d.left)) });
-    case 'living':
-      return t('line.living');
-    case 'equipment':
-      return t('line.equipment');
-    case 'commission':
-    case 'levies':
-      return t(`line.${d.k}`, { pct: n(d.pct).toLocaleString('en-ZA'), sales: money(n(d.sales)) });
-    case 'sellingPct':
-      return t('line.sellingPct', { pct: n(d.pct).toLocaleString('en-ZA'), sales: money(n(d.sales)) });
-    case 'periodCost': {
-      const name = d.c === 'feed' ? t('line.feed') : d.c === 'lick' ? t('line.lick') : t('line.vet');
-      if (n(d.mo) > 0 && n(d.mo) < 12) {
-        return t(d.p === 'quarter' ? 'line.costQuarterWinter' : 'line.costMonthWinter', { name, amount: money(n(d.amt)) });
-      }
-      return t(d.p === 'quarter' ? 'line.costQuarter' : 'line.costMonth', { name, amount: money(n(d.amt)) });
-    }
-    case 'yearlyCost':
-      return t('line.yearlyCost', { name: t(`line.yearly.${String(d.c)}` as MessageKey) });
-    case 'labour':
-    case 'rations':
-      return t(`line.${d.k}`, { n: n(d.n), amount: money(n(d.m)) });
-    case 'labourOnCost':
-      return t('line.labourOnCost', { pct: n(d.pct).toLocaleString('en-ZA') });
-    default:
-      return item.description;
-  }
-}
-
-/** The small "how many × what price" line under a forecast line, or null when there is nothing to multiply */
-function quantityLine(item: ForecastLineItem, t: TFunction, money: Money): string | null {
-  const d = lineDetails(item);
-  const k = d?.k;
-  if (k === 'yearlyCost' || k === 'labourOnCost' || k === 'sellingPct' || k === 'commission' || k === 'levies'
-    || k === 'interest' || k === 'capital' || k === 'equipment') return null;
-  if (k === 'living') return t('forecast.monthsTimes', { n: qty(item.quantity), price: money(item.unitPrice) });
-  if (k === 'periodCost') {
-    return d?.pl == null ? null : t('forecast.lsuTimes', { n: qty(item.quantity), price: money(item.unitPrice, 2) });
-  }
-  if (k === 'labour' || k === 'rations' || item.category === 'Labour') {
-    return t('forecast.workersTimes', { n: qty(item.quantity), price: money(item.unitPrice, 2) });
-  }
-  return t('forecast.animalsTimes', { n: qty(item.quantity), price: money(item.unitPrice, 2) });
-}
-
 export default function ForecastPage() {
   return (
     <Suspense fallback={<PageLoader />}>
@@ -354,9 +213,17 @@ function ForecastDetail({
 
   return (
     <div>
-      <h2 className="text-white text-xl font-semibold">
-        {t('forecast.title', { from: forecast.baseYear, to: forecast.baseYear + forecast.forecastYears - 1 })}
-      </h2>
+      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+        <h2 className="text-white text-xl font-semibold">
+          {t('forecast.title', { from: forecast.baseYear, to: forecast.baseYear + forecast.forecastYears - 1 })}
+        </h2>
+        <Link
+          href={`/farms/${forecast.farmId}/forecast/print?id=${forecast.id}&year=${forecast.baseYear}`}
+          className="inline-flex items-center gap-2 self-start border border-stone-600 hover:border-stone-400 text-white text-base font-medium px-4 py-2.5 rounded-lg transition-colors"
+        >
+          <Printer className="w-4 h-4" /> {t('budget.open')}
+        </Link>
+      </div>
       <p className="text-stone-300 text-base mt-1">
         {t(totalNet >= 0 ? 'forecast.totalProfit' : 'forecast.totalLoss', { n: forecast.forecastYears })}{' '}
         <span className={cn('font-semibold', totalNet >= 0 ? 'text-emerald-400' : 'text-red-400')}>
@@ -387,7 +254,8 @@ function ForecastDetail({
 function Warnings({ years }: { years: ForecastYear[] }) {
   const money = useMoney();
   const t = useT();
-  const over = years.find((y) => y.capacityLsu != null && y.lsu != null && y.lsu > y.capacityLsu);
+  // Over only when the whole numbers shown say so: "417 LSU on veld for 417" is not over
+  const over = years.find((y) => y.capacityLsu != null && y.lsu != null && Math.round(y.lsu) > Math.round(y.capacityLsu));
   let low: { balance: number; month: number; year: number } | null = null;
   for (const y of years) {
     if (!y.cashFlow) continue;

@@ -19,5 +19,12 @@ public interface IForecastService
         IReadOnlyDictionary<string, int>? herdOverride,
         IReadOnlyList<Loan>? loansOverride);
 
+    /// <summary>
+    /// Runs the forecast on the saved inputs once per scenario (drought,
+    /// standstill, prices, ...) without saving anything, to compare them.
+    /// </summary>
+    Task<(int BaseYear, IReadOnlyList<List<EngineYear>> Results)> CompareAsync(
+        Guid farmId, Guid userId, int years, IReadOnlyList<Scenario> scenarios);
+
     Task<bool> DeleteForecastAsync(Guid forecastId, Guid farmId, Guid userId);
 }

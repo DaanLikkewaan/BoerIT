@@ -20,8 +20,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     <AuthGuard>
       <div className="flex min-h-screen bg-stone-950">
         <Sidebar />
-        <main className="flex-1 min-w-0 overflow-x-clip pt-14 lg:pt-0">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+        <main className="flex-1 min-w-0 overflow-x-clip pt-14 lg:pt-0 print:pt-0">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8 print:p-0 print:max-w-none">
             {children}
           </div>
         </main>
